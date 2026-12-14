@@ -105,6 +105,10 @@ npm install
 npm run build
 ```
 
+## Dates
+
+Every "today" is the **America/Chicago** date, computed in code (`chicagoToday()`) and passed to SQL as a parameter. The Plane DB sessions run in UTC, so SQL `CURRENT_DATE` is the UTC date and rolls to tomorrow at 18:00 CST; a test fails if `CURRENT_DATE` reappears in `src/queries.ts`. `tasks_due` tags `OVERDUE` when `target_date` is before the Chicago date.
+
 ## Output format
 
 Compact one-liner for list operations:

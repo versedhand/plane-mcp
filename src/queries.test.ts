@@ -166,6 +166,26 @@ describe('tasksDue', () => {
     const result = await tasksDue('personal');
     expect(typeof result).toBe('string');
   });
+
+  // Real SQL (the $2::date cutoff) with a fixed clock: 18:30 CST on Sunday 2026-12-13 is already Monday in UTC.
+  // Tomorrow's task must NOT be listed; an earlier one is OVERDUE; today's is listed unmarked.
+  itLive('at 18:30 CST lists today and overdue, not tomorrow', async () => {
+    const ids: string[] = [];
+    for (const [name, due] of [['tzdue overdue', '2026-12-11'], ['tzdue today', '2026-12-13'], ['tzdue tomorrow', '2026-12-14']]) {
+      const r = await createIssue({ project: 'PRJ', name, target_date: due, instance: 'personal' });
+      ids.push(r.match(/id: ([0-9a-f-]+)/)![1]);
+    }
+    try {
+      const out = await tasksDue('personal', new Date('2026-12-14T00:30:00Z'));
+      expect(out).toMatch(/tzdue overdue .*Due: 2026-12-11 OVERDUE/);
+      expect(out).toMatch(/tzdue today .*Due: 2026-12-13 \|/);
+      expect(out).not.toContain('tzdue tomorrow');
+      const later = await tasksDue('personal', new Date('2026-12-14T06:30:00Z')); // 00:30 CST Monday
+      expect(later).toContain('tzdue tomorrow');
+    } finally {
+      await getPool('personal').query('UPDATE issues SET deleted_at = NOW() WHERE id = ANY($1::uuid[])', [ids]);
+    }
+  });
 });
 
 // REMOVED 2026-07-31: the `recurrence` describe block tested the sidecar recurrence

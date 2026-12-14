@@ -934,7 +934,7 @@ async function processRecurrence(rule: RecurrenceRule): Promise<string> {
   );
   const currentDue = currentIssue.length > 0 && currentIssue[0].target_date
     ? new Date(currentIssue[0].target_date)
-    : new Date();
+    : chicagoTodayAsDate();
 
   const nextDue = calculateNextDue(rule, currentDue);
   const nextDateStr = formatDate(nextDue);
@@ -972,18 +972,16 @@ async function handleExerciseCycle(rule: RecurrenceRule): Promise<string> {
      JOIN states s ON i.state_id = s.id
      WHERE i.project_id = $1 AND i.deleted_at IS NULL
      AND s.group = 'completed'
-     AND i.completed_at::date = CURRENT_DATE - 1
+     AND (i.completed_at AT TIME ZONE 'America/Chicago')::date = $2::date
      AND i.name LIKE 'Exercise%'`,
-    [rule.plane_project_id],
+    [rule.plane_project_id, addDays(chicagoToday(), -1)],
     rule.plane_instance,
   );
   const hadYesterday = parseInt(yesterdayCheck[0]?.cnt || '0') > 0;
 
   // Day 2+ of streak: rest day, due in 2 days. Day 1 or gap: due tomorrow.
   const daysUntilNext = hadYesterday ? 2 : 1;
-  const nextDue = new Date();
-  nextDue.setDate(nextDue.getDate() + daysUntilNext);
-  const nextDateStr = formatDate(nextDue);
+  const nextDateStr = addDays(chicagoToday(), daysUntilNext);
 
   const newName = `Exercise — ${nextType}`;
   const result = await createIssue({
@@ -1032,13 +1030,52 @@ function calculateNextDue(rule: RecurrenceRule, currentDue: Date): Date {
   return next;
 }
 
+// --- "Today" is the America/Chicago date, everywhere ---
+// The Plane and lifedb sessions run in UTC (SHOW timezone = UTC, measured 2026-12-13), so SQL CURRENT_DATE
+// is the UTC date and flips to tomorrow at 18:00 CST / 19:00 CDT; `new Date().toISOString()` does the same.
+// tasks_due then listed Monday's tasks as due on Sunday evening. Compute the Chicago date here and pass it
+// to SQL as a parameter. Never write CURRENT_DATE in a query (a test greps for it).
+const CHICAGO_TZ = 'America/Chicago';
+const chicagoDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: CHICAGO_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+/** The Chicago calendar date of `now` as YYYY-MM-DD. */
+export function chicagoToday(now: Date = new Date()): string {
+  return chicagoDateFmt.format(now);
+}
+
+/** YYYY-MM-DD plus `n` days (pure calendar arithmetic, no time zone involved). */
+export function addDays(ymd: string, n: number): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+/**
+ * A `date` column as YYYY-MM-DD. node-pg returns `date` as a JS Date at LOCAL midnight, so read its local
+ * parts (toISOString would shift the day in any zone east of UTC). A string passes through.
+ */
+export function dateStr(v: Date | string | null | undefined): string | null {
+  if (v == null) return null;
+  if (typeof v === 'string') return v.slice(0, 10);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())}`;
+}
+
+/** The Chicago date as a local-midnight Date, the shape calculateNextDue/formatDate work in. */
+function chicagoTodayAsDate(now: Date = new Date()): Date {
+  const [y, m, d] = chicagoToday(now).split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
 function formatDate(d: Date): string {
-  return d.toISOString().split('T')[0];
+  return dateStr(d)!;
 }
 
 // --- Tasks Due (cross-instance) ---
 
-export async function tasksDue(instance?: InstanceName | 'all'): Promise<string> {
+export async function tasksDue(instance?: InstanceName | 'all', now: Date = new Date()): Promise<string> {
+  const today = chicagoToday(now);
   const instances = instance === 'all' || !instance
     ? getAvailableInstances()
     : [instance as InstanceName];
@@ -1070,14 +1107,14 @@ export async function tasksDue(instance?: InstanceName | 'all'): Promise<string>
          WHERE i.workspace_id = $1
            AND i.deleted_at IS NULL AND i.archived_at IS NULL
            AND s.group NOT IN ('completed', 'cancelled')
-           AND (i.target_date <= CURRENT_DATE OR i.target_date IS NULL)
+           AND (i.target_date <= $2::date OR i.target_date IS NULL)
          ORDER BY
            i.target_date NULLS LAST,
            CASE i.priority
              WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
              WHEN 'low' THEN 3 ELSE 4
            END`,
-        [wsId],
+        [wsId, today],
         inst,
       );
 
@@ -1087,9 +1124,10 @@ export async function tasksDue(instance?: InstanceName | 'all'): Promise<string>
         // undated in case we miss them"). Before this, an item with no target_date could NEVER
         // appear here -- and since every daily surfacing runs through tasksDue, 178 of his 220
         // open items were structurally unreachable. Measured the day of the ruling.
-        const undated = r.target_date == null;
-        const overdue = !undated && r.target_date < new Date().toISOString().split('T')[0] ? ' OVERDUE' : '';
-        const dueField = undated ? 'NO DUE DATE' : `Due: ${r.target_date}${overdue}`;
+        // pg gives a Date; compare YYYY-MM-DD strings (a Date < string is always false: no OVERDUE ever showed)
+        const due = dateStr(r.target_date);
+        const overdue = due != null && due < today ? ' OVERDUE' : '';
+        const dueField = due == null ? 'NO DUE DATE' : `Due: ${due}${overdue}`;
         allLines.push(`${priority}${r.project_identifier}-${r.sequence_id}: ${r.name} | ${r.assignees} | ${dueField} | ${r.state_name} [${inst}]`);
       }
     } catch (err: any) {
