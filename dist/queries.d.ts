@@ -30,6 +30,8 @@ export declare function updateIssue(issueId: string, updates: {
     target_date?: string;
     start_date?: string;
     description?: string;
+    description_html?: string;
+    prepend_line?: string;
     labels?: string[];
 }, instance?: InstanceName): Promise<string>;
 export declare function completeIssue(issueIds: string[], instance?: InstanceName): Promise<string>;

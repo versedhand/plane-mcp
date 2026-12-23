@@ -109,6 +109,21 @@ npm run build
 
 Every "today" is the **America/Chicago** date, computed in code (`chicagoToday()`) and passed to SQL as a parameter. The Plane DB sessions run in UTC, so SQL `CURRENT_DATE` is the UTC date and rolls to tomorrow at 18:00 CST; a test fails if `CURRENT_DATE` reappears in `src/queries.ts`. `tasks_due` tags `OVERDUE` when `target_date` is before the Chicago date.
 
+## Descriptions
+
+`create_issue` / `update_issue` take `description` as plain text: blank-line-separated paragraphs become separate
+`<p>`, single newlines become `<br>`, and the text is HTML-escaped (before 1.3.7 the whole text went into ONE `<p>`
+unescaped, so paragraphs, lists and tables ran together). `update_issue` also takes:
+
+- `description_html` — HTML passed through unchanged, for real lists/headings/tables. Replaces the whole description.
+- `prepend_line` — one line inserted as its own `<p>` at the top; the stored description is read and left byte-for-byte
+  as it was (the Plane sweep's `AGENT: <lane> <date>` / `NEEDS ISAAC: ...` marker). A re-run with the same first line
+  writes nothing. Not combinable with `description` or `description_html`.
+
+`description` and `description_html` are mutually exclusive. Every description write is read back and compared as text; a
+mismatch is reported as drift instead of `(verified)`. The prepend is read-then-write (the REST API has no atomic
+prepend), so two writers editing the same description in the same instant can lose one edit.
+
 ## Output format
 
 Compact one-liner for list operations:

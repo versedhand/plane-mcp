@@ -2,6 +2,7 @@ import { query, execute, getWorkspaceSlug, getAvailableInstances, getLifedbPool 
 import type { InstanceName } from './db.js';
 import { hasApiConfig, apiCreateWorkItem, apiUpdateWorkItem } from './api.js';
 import { randomUUID } from 'crypto';
+import { textToHtml, htmlToStripped, prependLine } from './description.js';
 
 // Cache workspace IDs per instance
 const workspaceIds = new Map<InstanceName, string>();
@@ -229,6 +230,19 @@ export async function getIssue(issueId: string, instance: InstanceName = 'person
   return lines.join('\n');
 }
 
+/** Legacy `issues.description` jsonb (SQL fallback only): one paragraph node per blank-line-separated paragraph. */
+function textToJsonDoc(text: string): string {
+  const paragraphs = text
+    .replace(/\r\n?/g, '\n')
+    .split(/\n[ \t]*(?:\n[ \t]*)+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  return JSON.stringify({
+    type: 'doc',
+    content: paragraphs.map((p) => ({ type: 'paragraph', content: [{ type: 'text', text: p }] })),
+  });
+}
+
 export async function createIssue(opts: {
   project: string;
   name: string;
@@ -351,8 +365,9 @@ export async function createIssue(opts: {
     }
   }
 
-  const descText = opts.description || '';
-  const descHtml = descText ? `<p>${descText}</p>` : '';
+  // 2026-12-23: paragraphs, <br> and escaping live in description.ts (this used to be `<p>${text}</p>`).
+  const descHtml = textToHtml(opts.description || '');
+  const descText = htmlToStripped(descHtml);
 
   // --- REST API path (preferred: triggers notifications) ---
   if (hasApiConfig(inst)) {
@@ -385,9 +400,7 @@ export async function createIssue(opts: {
   const issueId = randomUUID();
   const now = new Date().toISOString();
 
-  const descJson = descText
-    ? JSON.stringify({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: descText }] }] })
-    : '{}';
+  const descJson = descText ? textToJsonDoc(opts.description || '') : '{}';
 
   await execute(
     `INSERT INTO issues (id, name, description, description_html, description_stripped, priority, state_id,
@@ -514,9 +527,10 @@ async function verifyIssueWrite(
   issueId: string,
   updates: { name?: string; priority?: string; target_date?: string; start_date?: string; state?: string },
   instance: InstanceName,
+  expectedDescHtml?: string,
 ): Promise<string[]> {
   const after = await query(
-    `SELECT i.name, i.target_date, i.start_date, i.priority, s.name AS state_name, s."group" AS state_group
+    `SELECT i.name, i.target_date, i.start_date, i.priority, i.description_html, s.name AS state_name, s."group" AS state_group
      FROM issues i LEFT JOIN states s ON i.state_id = s.id
      WHERE i.id = $1 AND i.deleted_at IS NULL`,
     [issueId],
@@ -533,6 +547,16 @@ async function verifyIssueWrite(
     drift.push(`target_date is ${gotDate(row.target_date) ?? 'null'}`);
   if (updates.start_date !== undefined && gotDate(row.start_date) !== wantDate(updates.start_date))
     drift.push(`start_date is ${gotDate(row.start_date) ?? 'null'}`);
+  // The description is compared as TEXT (paragraph/<br> breaks kept, tags, attributes and spacing dropped): Plane's
+  // editor re-serialises the HTML it is given (adds class attributes, changes <br>), so a byte compare would cry
+  // wolf on every write, while a swallowed or body-destroying write still shows up as different text.
+  if (expectedDescHtml !== undefined) {
+    const norm = (h: string | null | undefined) => htmlToStripped(h).replace(/\s+/g, ' ').trim();
+    if (norm(row.description_html) !== norm(expectedDescHtml))
+      drift.push(
+        `description text is "${norm(row.description_html).slice(0, 80)}${norm(row.description_html).length > 80 ? '…' : ''}" (not what was written)`,
+      );
+  }
   // The dangerous one: a completion nobody asked for.
   if (updates.state === undefined && row.state_group === 'completed')
     drift.push(`⚠ state is now "${row.state_name}" (completed) and that was not requested`);
@@ -549,10 +573,23 @@ export async function updateIssue(
     target_date?: string;
     start_date?: string;
     description?: string;
+    description_html?: string;
+    prepend_line?: string;
     labels?: string[];
   },
   instance: InstanceName = 'personal',
 ): Promise<string> {
+  // Description arguments are checked before anything is read or written.
+  if (updates.description !== undefined && updates.description_html !== undefined)
+    throw new Error('Pass either description or description_html (plain text vs HTML), not both — nothing was changed.');
+  if (updates.prepend_line !== undefined) {
+    if (updates.description !== undefined || updates.description_html !== undefined)
+      throw new Error(
+        'prepend_line cannot be combined with description or description_html (it keeps the existing body as it is) — nothing was changed.',
+      );
+    if (!updates.prepend_line.trim()) throw new Error('prepend_line is empty — nothing to insert; nothing was changed.');
+  }
+
   // Look up issue's project (needed for both paths)
   const issueRows = await query(
     `SELECT i.project_id, i.workspace_id, p.identifier as project_identifier, i.sequence_id
@@ -563,6 +600,30 @@ export async function updateIssue(
   );
   if (issueRows.length === 0) return 'Issue not found.';
   const { project_id: projectId, project_identifier: projectIdentifier, sequence_id: seqId } = issueRows[0];
+
+  // The description HTML to write (undefined = leave the description alone).
+  //   description       plain text -> paragraphs / <br> / escaped; '' clears
+  //   description_html  passed through as given
+  //   prepend_line      the CURRENT html read from the row, one <p>line</p> put in front, the rest untouched
+  let descHtml: string | undefined;
+  let descNote = '';
+  if (updates.description !== undefined) descHtml = textToHtml(updates.description);
+  else if (updates.description_html !== undefined) descHtml = updates.description_html;
+  else if (updates.prepend_line !== undefined) {
+    const cur = await query(
+      `SELECT description_html FROM issues WHERE id = $1 AND deleted_at IS NULL`,
+      [issueId],
+      instance,
+    );
+    const p = prependLine(cur[0]?.description_html, updates.prepend_line);
+    if (p.changed) descHtml = p.html;
+    else descNote = ` (first line already "${updates.prepend_line.trim()}", description left as it was)`;
+  }
+  const otherFields = (
+    ['name', 'priority', 'state', 'assignee', 'target_date', 'start_date', 'labels'] as const
+  ).some((k) => updates[k] !== undefined);
+  if (descHtml === undefined && !otherFields && descNote)
+    return `${projectIdentifier}-${seqId}: nothing written${descNote}`;
 
   // Resolve state name/group to UUID if provided
   let stateId: string | undefined;
@@ -662,9 +723,7 @@ export async function updateIssue(
     if (updates.priority !== undefined) apiParams.priority = updates.priority;
     // FIX 2026-08-02: update_issue exposed no description field, so an agent could
     // not write findings back onto an issue and had to keep the record elsewhere.
-    if (updates.description !== undefined) {
-      apiParams.description_html = updates.description ? `<p>${updates.description}</p>` : '';
-    }
+    if (descHtml !== undefined) apiParams.description_html = descHtml;
     if (stateId !== undefined) apiParams.state = stateId;
     if (assigneeIds !== undefined) apiParams.assignees = assigneeIds;
     if (labelIds !== undefined) apiParams.labels = labelIds;
@@ -672,10 +731,10 @@ export async function updateIssue(
     if (updates.start_date !== undefined) apiParams.start_date = updates.start_date || null;
 
     await apiUpdateWorkItem(projectId, issueId, apiParams, instance);
-    const drift = await verifyIssueWrite(issueId, updates, instance);
+    const drift = await verifyIssueWrite(issueId, updates, instance, descHtml);
     if (drift.length > 0)
       return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this.`;
-    return `Updated ${projectIdentifier}-${seqId} (verified)`;
+    return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
   }
 
   // --- SQL fallback ---
@@ -708,20 +767,18 @@ export async function updateIssue(
     paramIdx++;
   }
 
-  if (updates.description !== undefined) {
-    const dTxt = updates.description || '';
-    const dHtml = dTxt ? `<p>${dTxt}</p>` : '';
-    const dJson = dTxt
-      ? JSON.stringify({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: dTxt }] }] })
-      : '{}';
-    setClauses.push(`description = $${paramIdx}::jsonb`);
-    params.push(dJson);
-    paramIdx++;
+  if (descHtml !== undefined) {
+    // The legacy jsonb is rebuilt only for plain text; a prepend leaves it, html passthrough empties it.
+    if (updates.prepend_line === undefined) {
+      setClauses.push(`description = $${paramIdx}::jsonb`);
+      params.push(updates.description !== undefined && descHtml ? textToJsonDoc(updates.description) : '{}');
+      paramIdx++;
+    }
     setClauses.push(`description_html = $${paramIdx}`);
-    params.push(dHtml);
+    params.push(descHtml);
     paramIdx++;
     setClauses.push(`description_stripped = $${paramIdx}`);
-    params.push(dTxt);
+    params.push(htmlToStripped(descHtml));
     paramIdx++;
   }
 
@@ -798,10 +855,10 @@ export async function updateIssue(
 
   // Same read-back as the API path. `result` is a raw pg command tag ("UPDATE 1")
   // and says nothing about whether the row now holds what was asked for.
-  const drift = await verifyIssueWrite(issueId, updates, instance);
+  const drift = await verifyIssueWrite(issueId, updates, instance, descHtml);
   if (drift.length > 0)
     return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this. (${result})`;
-  return `Updated ${projectIdentifier}-${seqId} (verified)`;
+  return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
 }
 
 export async function completeIssue(issueIds: string[], instance: InstanceName = 'personal'): Promise<string> {

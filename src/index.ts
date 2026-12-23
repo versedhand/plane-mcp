@@ -130,7 +130,7 @@ server.tool(
     priority: z.string().optional().describe('Priority: urgent, high, medium, low, none (default: none)'),
     state: z.string().optional().describe('State name or group (default: unstarted)'),
     assignee: z.string().optional().describe('Assignee name or email (partial match)'),
-    description: z.string().optional().describe('Issue description (plain text)'),
+    description: z.string().optional().describe('Issue description (plain text; blank-line-separated paragraphs become separate <p>, newlines <br>, text is escaped)'),
     target_date: z.string().optional().describe('Due date (YYYY-MM-DD)'),
     start_date: z.string().optional().describe('Start date (YYYY-MM-DD)'),
     labels: z.array(z.string()).optional().describe('Label names to attach. MUST already exist — an unknown label FAILS the call rather than being silently dropped.'),
@@ -158,13 +158,22 @@ server.tool(
     target_date: z.string().optional().describe('New due date (YYYY-MM-DD, empty string to clear)'),
     start_date: z.string().optional().describe('New start date (YYYY-MM-DD, empty string to clear)'),
     description: z.string().optional().describe(
-      'New description (plain text) — ⛔ REPLACES THE ENTIRE DESCRIPTION. There is no append or '
-      + 'prepend semantic: the body is rebuilt from this string and the existing value is never read. '
-      + 'To add a line (e.g. a REVIEWED: stamp) you MUST read the current description with get_issue '
-      + 'first and pass the whole thing back, or use ~/projects/scripts/plane-stamp.py which does that '
-      + 'for you. ⚠️ The write is NOT read back for this field, so a call that destroys the body still '
-      + 'returns "(verified)", and the SQL path writes no issue_activities row — there is no undo. '
-      + 'Empty string clears it.',
+      'New description (plain text) — ⛔ REPLACES THE ENTIRE DESCRIPTION; the existing value is never read. '
+      + 'Blank-line-separated paragraphs become separate <p>, single newlines become <br>, and the text is '
+      + 'HTML-escaped (so lists/tables written as text stay on their own lines; for real <ul>/<table> markup use '
+      + 'description_html). Empty string clears it. To ADD one line to an existing description use prepend_line, '
+      + 'never get_issue + this field. The write is read back and a mismatch is reported; the SQL path writes no '
+      + 'issue_activities row — there is no undo. Not with description_html or prepend_line.',
+    ),
+    description_html: z.string().optional().describe(
+      'New description as HTML, passed through UNCHANGED (not escaped) — ⛔ REPLACES THE ENTIRE DESCRIPTION. '
+      + 'Use it for lists, headings and tables. Not with description or prepend_line.',
+    ),
+    prepend_line: z.string().optional().describe(
+      'ONE line to put at the very top of the description as its own <p> (escaped); the rest of the description is '
+      + 'read from the issue and left byte-for-byte as it was. For the sweep markers `AGENT: <lane> <date>` and '
+      + '`NEEDS ISAAC: ...`. Newlines in it collapse to a space. If the first paragraph already is exactly this '
+      + 'line nothing is written, so a re-run does not stack duplicates. Not with description or description_html.',
     ),
     labels: z.array(z.string()).optional().describe('Label names — REPLACES all labels on the issue. Must already exist; an unknown label fails the call. Pass [] to clear.'),
     instance: instanceParam,
