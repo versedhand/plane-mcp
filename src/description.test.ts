@@ -60,6 +60,7 @@ describe('htmlToStripped', () => {
 
 describe('prependLine', () => {
   it('puts one <p>line</p> in front and leaves the rest byte-for-byte', () => {
+    expect(prependLine('<p>&#x110000;</p>', 'FLAG').changed).toBe(true);
     const cur = '<p class="x">Body &amp; more</p><ul><li>a</li></ul><table><tr><td>1</td></tr></table>';
     expect(prependLine(cur, 'AGENT: office 2026-12-23')).toEqual({
       html: '<p>AGENT: office 2026-12-23</p>' + cur,
@@ -84,6 +85,10 @@ describe('prependLine', () => {
   });
 
   it('is a no-op when the first paragraph already is exactly that line', () => {
+    for (const quote of ['"', '&quot;', '&#34;']) {
+      const html = `<p>A ${quote}B${quote}</p><p>body</p>`;
+      expect(prependLine(html, 'A "B"')).toEqual({ html, changed: false });
+    }
     const cur = '<p>AGENT: office 2026-12-23</p><p>body</p>';
     expect(prependLine(cur, 'AGENT: office 2026-12-23')).toEqual({ html: cur, changed: false });
     expect(prependLine('<p class="a">AGENT: office 2026-12-23</p>x', 'AGENT: office 2026-12-23').changed).toBe(false);

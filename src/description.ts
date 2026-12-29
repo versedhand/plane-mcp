@@ -37,7 +37,7 @@ export function htmlToStripped(html: string | null | undefined): string {
     .replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (m, e: string) => {
       if (e[0] === '#') {
         const code = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+        return code <= 0x10ffff ? String.fromCodePoint(code) : m;
       }
       return NAMED_ENTITIES[e.toLowerCase()] ?? m;
     })
@@ -58,6 +58,6 @@ export function prependLine(
   const cur = currentHtml || '';
   const para = `<p>${escapeHtml(one)}</p>`;
   const first = /^\s*<p\b[^>]*>(.*?)<\/p>/is.exec(cur);
-  if (first && first[1] === escapeHtml(one)) return { html: cur, changed: false };
+  if (first && htmlToStripped(first[1]) === one) return { html: cur, changed: false };
   return { html: para + cur, changed: true };
 }
