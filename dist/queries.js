@@ -203,22 +203,37 @@ function textToJsonDoc(text) {
         content: paragraphs.map((p) => ({ type: 'paragraph', content: [{ type: 'text', text: p }] })),
     });
 }
+// ⛔ is_active is load-bearing (fixed 2026-09-01): "Isaac" once matched a disabled duplicate account and 48 of
+// his open tasks went to an account he cannot see or log into. The defect was matching the WRONG one silently,
+// so a fragment is used only when unique; an exact email wins.
+async function resolveAssignee(input, instance) {
+    const users = await query(`SELECT id, email FROM users WHERE is_active = true
+     AND (strpos(lower(first_name), lower($1)) > 0 OR strpos(lower(email), lower($1)) > 0)
+     ORDER BY email, id`, [input], instance);
+    const exact = users.filter(u => u.email?.toLowerCase() === input.toLowerCase());
+    const matches = exact.length ? exact : users;
+    if (matches.length > 1)
+        throw new Error('Ambiguous assignee. Use a unique email.');
+    return matches[0]?.id;
+}
 export async function createIssue(opts) {
     const inst = opts.instance || 'personal';
     const wsId = await getWorkspaceId(inst);
-    // Resolve project (supports UUID, identifier, or name)
+    const byId = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(opts.project);
     const projects = await query(`SELECT id, identifier FROM projects
      WHERE workspace_id = $1 AND deleted_at IS NULL
-     AND (id::text = $2 OR identifier = $2 OR name ILIKE $2)`, [wsId, opts.project], inst);
+     AND ${byId ? 'id = $2::uuid' : '(identifier = $2 OR lower(name) = lower($2))'}`, [wsId, opts.project], inst);
     if (projects.length === 0)
         throw new Error(`Project '${opts.project}' not found`);
+    if (projects.length > 1)
+        throw new Error('Ambiguous project. Use the project UUID.');
     const projectId = projects[0].id;
     const projectIdentifier = projects[0].identifier;
     // Resolve state (needed for both API and SQL paths)
     let stateId;
     if (opts.state) {
         const states = await query(`SELECT id FROM states WHERE project_id = $1 AND deleted_at IS NULL
-       AND (name ILIKE $2 OR "group" = $2) ORDER BY sequence LIMIT 1`, [projectId, opts.state], inst);
+       AND (lower(name) = lower($2) OR "group" = $2) ORDER BY sequence LIMIT 1`, [projectId, opts.state], inst);
         if (states.length === 0)
             throw new Error(`State '${opts.state}' not found`);
         stateId = states[0].id;
@@ -237,23 +252,7 @@ export async function createIssue(opts) {
             stateId = states[0].id;
         }
     }
-    // Resolve assignee to user UUID (needed for both paths)
-    let assigneeId = null;
-    if (opts.assignee) {
-        const users = await query(
-        // ⛔ is_active AND a deterministic ORDER BY are BOTH load-bearing (fixed 2026-09-01).
-        // Before this the query was `... ILIKE $1 OR email ILIKE $1 LIMIT 1` with NO active filter and
-        // NO ordering, so "Isaac" matched both isaac@rirobinson.com AND the disabled duplicate
-        // isaac@versedhand.com, and Postgres returned whichever row it reached first. Result: 48 of his
-        // open tasks were assigned to a DISABLED account he cannot see or log into — 23 of them created
-        // AFTER a ticket was filed about the problem, because the ticket could not fix a resolver bug.
-        // Same shape for racquel (10 tasks). An unmatched name already throws, which is correct; the
-        // defect was matching the WRONG one silently.
-        `SELECT id FROM users WHERE (first_name ILIKE $1 OR email ILIKE $1) AND is_active = true
-         ORDER BY (email ILIKE $1) DESC, email LIMIT 1`, [`%${opts.assignee}%`], inst);
-        if (users.length > 0)
-            assigneeId = users[0].id;
-    }
+    const assigneeId = opts.assignee ? await resolveAssignee(opts.assignee, inst) : undefined;
     // Resolve label names to UUIDs (needed for both paths)
     // FIX 2026-08-02: an unknown label used to be SILENTLY DROPPED while the call
     // reported success. Measured cost: the corpus mandates a `research-review` label
@@ -275,7 +274,9 @@ export async function createIssue(opts) {
             // compares label NAMES, so it reports success on a wrong-UUID write and is
             // structurally blind to this. Same shape as the assignee resolver fixed earlier
             // the same day, fifteen lines away in this file.
-            const lblRows = await query(`SELECT id FROM labels WHERE workspace_id = $1 AND project_id = $2 AND name ILIKE $3 AND deleted_at IS NULL LIMIT 1`, [wsId, projectId, labelName], inst);
+            const lblRows = await query(`SELECT id FROM labels WHERE workspace_id = $1 AND project_id = $2 AND lower(name) = lower($3) AND deleted_at IS NULL LIMIT 2`, [wsId, projectId, labelName], inst);
+            if (lblRows.length > 1)
+                throw new Error(`Label '${labelName}' is ambiguous in this project.`);
             if (lblRows.length > 0)
                 labelIds.push(lblRows[0].id);
             else
@@ -291,6 +292,12 @@ export async function createIssue(opts) {
     // 2026-12-23: paragraphs, <br> and escaping live in description.ts (this used to be `<p>${text}</p>`).
     const descHtml = textToHtml(opts.description || '');
     const descText = htmlToStripped(descHtml);
+    function receipt(id, sequence, notes = []) {
+        const base = `Created ${projectIdentifier}-${sequence}: ${opts.name} (id: ${id})`;
+        if (opts.assignee && !assigneeId)
+            notes.push('⚠ ASSIGNEE NOT SET — no matching active user.');
+        return [base, ...notes].join('\n');
+    }
     // --- REST API path (preferred: triggers notifications) ---
     if (hasApiConfig(inst)) {
         const result = await apiCreateWorkItem(projectId, {
@@ -303,7 +310,7 @@ export async function createIssue(opts) {
             start_date: opts.start_date || null,
             target_date: opts.target_date || null,
         }, inst);
-        return `Created ${projectIdentifier}-${result.sequence_id}: ${opts.name} (id: ${result.id})`;
+        return receipt(result.id, result.sequence_id);
     }
     // --- SQL fallback (no API configured) ---
     await execute(`SELECT pg_advisory_lock(hashtext($1::text))`, [projectId], inst);
@@ -367,21 +374,18 @@ export async function createIssue(opts) {
             notes.push(`⚠️ LABEL(S) NOT ATTACHED: ${missing.join(', ')} — no such label in this workspace, so it was dropped. ` +
                 `Create the label in Plane first, or omit it. Attached: ${gotNames.length ? gotNames.join(', ') : 'none'}.`);
         }
-        if (opts.assignee) {
+        if (assigneeId) {
             const gotAssignees = await query(`SELECT u.email FROM issue_assignees ia JOIN users u ON u.id = ia.assignee_id
          WHERE ia.issue_id = $1`, [issueId], inst);
-            if (gotAssignees.length === 0) {
-                notes.push(`⚠️ ASSIGNEE NOT SET: "${opts.assignee}" matched no user — the issue is UNASSIGNED. ` +
-                    `Unassigned tasks are invisible tasks.`);
-            }
+            if (gotAssignees.length === 0)
+                notes.push('⚠ ASSIGNEE NOT SET — the issue is UNASSIGNED.');
         }
     }
     catch (e) {
         // Fail LOUD, never silent: an unverifiable create must not read like a clean one.
         notes.push(`⚠️ READ-BACK FAILED (${e instanceof Error ? e.message : String(e)}) — attributes UNVERIFIED.`);
     }
-    const base = `Created ${projectIdentifier}-${nextSeq}: ${opts.name} (id: ${issueId})`;
-    return notes.length > 0 ? `${base}\n${notes.join('\n')}` : base;
+    return receipt(issueId, nextSeq, notes);
 }
 /**
  * Read an issue back after a write and report any drift from what was asked for.
@@ -396,8 +400,8 @@ export async function createIssue(opts) {
  * This runs in BOTH paths deliberately: the first version of this fix was added only
  * to the API path, and `hasApiConfig` is false here, so it guarded code that never ran.
  */
-async function verifyIssueWrite(issueId, updates, instance, expectedDescHtml) {
-    const after = await query(`SELECT i.name, i.target_date, i.start_date, i.priority, i.description_html, s.name AS state_name, s."group" AS state_group
+async function verifyIssueWrite(issueId, updates, instance, expectedDescHtml, expectedStateId, reopen = false) {
+    const after = await query(`SELECT i.name, i.target_date, i.start_date, i.priority, i.description_html, i.state_id, i.completed_at, s.name AS state_name, s."group" AS state_group
      FROM issues i LEFT JOIN states s ON i.state_id = s.id
      WHERE i.id = $1 AND i.deleted_at IS NULL`, [issueId], instance);
     const drift = [];
@@ -422,6 +426,10 @@ async function verifyIssueWrite(issueId, updates, instance, expectedDescHtml) {
         if (norm(row.description_html) !== norm(expectedDescHtml))
             drift.push(`description text is "${norm(row.description_html).slice(0, 80)}${norm(row.description_html).length > 80 ? '…' : ''}" (not what was written)`);
     }
+    if (expectedStateId && row.state_id !== expectedStateId)
+        drift.push('did not reach the requested state');
+    if (reopen && row.completed_at !== null)
+        drift.push('completed_at was not cleared');
     // The dangerous one: a completion nobody asked for.
     if (updates.state === undefined && row.state_group === 'completed')
         drift.push(`⚠ state is now "${row.state_name}" (completed) and that was not requested`);
@@ -465,22 +473,24 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
     const otherFields = ['name', 'priority', 'state', 'assignee', 'target_date', 'start_date', 'labels'].some((k) => updates[k] !== undefined);
     if (descHtml === undefined && !otherFields && descNote)
         return `${projectIdentifier}-${seqId}: nothing written${descNote}`;
-    // Resolve state name/group to UUID if provided
-    let stateId;
-    if (updates.state) {
+    let resolvedState;
+    if (updates.state !== undefined) {
+        if (!updates.state.trim())
+            throw new Error('State is empty');
         const states = await query(`SELECT id, "group" FROM states WHERE project_id = $1 AND deleted_at IS NULL
-       AND (name ILIKE $2 OR "group" = $2) ORDER BY sequence LIMIT 1`, [projectId, updates.state], instance);
-        if (states.length > 0) {
-            stateId = states[0].id;
-        }
-        else {
+       AND (lower(name) = lower($2) OR "group" = $2) ORDER BY sequence LIMIT 1`, [projectId, updates.state], instance);
+        resolvedState = states[0];
+        if (!resolvedState) {
             // Fallback: project has no states — search workspace-wide for a matching state
-            const fallbackStates = await query(`SELECT id, "group" FROM states WHERE workspace_id = $1 AND deleted_at IS NULL
-         AND (name ILIKE $2 OR "group" = $2) ORDER BY sequence LIMIT 1`, [issueRows[0].workspace_id, updates.state], instance);
-            if (fallbackStates.length > 0)
-                stateId = fallbackStates[0].id;
+            [resolvedState] = await query(`SELECT id, "group" FROM states WHERE workspace_id = $1 AND deleted_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM states WHERE project_id = $3 AND deleted_at IS NULL)
+         AND (lower(name) = lower($2) OR "group" = $2) ORDER BY sequence LIMIT 1`, [issueRows[0].workspace_id, updates.state, projectId], instance);
         }
+        if (!resolvedState)
+            throw new Error(`State '${updates.state}' not found`);
     }
+    const stateId = resolvedState?.id;
+    const reopen = resolvedState && !['completed', 'cancelled'].includes(resolvedState.group);
     // Resolve label names to UUIDs. Same rule as createIssue: an unknown label FAILS
     // rather than being silently dropped. Added 2026-08-02 — update_issue had no labels
     // param at all, so a label could never be attached to an EXISTING issue and the 31
@@ -493,7 +503,9 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
             // ⛔ project_id IS LOAD-BEARING — see the note at the createIssue call site.
             // Labels are per-project; a workspace-wide lookup silently attaches another
             // project's label and the name-based read-back cannot see it.
-            const rows = await query(`SELECT id FROM labels WHERE workspace_id = $1 AND project_id = $2 AND name ILIKE $3 AND deleted_at IS NULL LIMIT 1`, [issueRows[0].workspace_id, issueRows[0].project_id, labelName], instance);
+            const rows = await query(`SELECT id FROM labels WHERE workspace_id = $1 AND project_id = $2 AND lower(name) = lower($3) AND deleted_at IS NULL LIMIT 2`, [issueRows[0].workspace_id, issueRows[0].project_id, labelName], instance);
+            if (rows.length > 1)
+                throw new Error(`Label '${labelName}' is ambiguous in this project.`);
             if (rows.length > 0)
                 labelIds.push(rows[0].id);
             else
@@ -505,36 +517,16 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
                 `Existing labels: ${known.map((r) => r.name).join(', ') || '(none)'}`);
         }
     }
-    // Resolve assignee name/email to UUID if provided
+    // Replace the assignment on both paths. An empty string explicitly unassigns.
     let assigneeIds;
     if (updates.assignee !== undefined) {
-        if (updates.assignee === '') {
-            assigneeIds = []; // unassign
+        const id = updates.assignee ? await resolveAssignee(updates.assignee, instance) : undefined;
+        if (updates.assignee && !id) {
+            throw new Error(`Assignee '${updates.assignee}' not found — nothing was changed. ` +
+                `Use a name or email fragment that matches a workspace member.`);
         }
-        else {
-            const users = await query(
-            // ⛔ is_active AND a deterministic ORDER BY are BOTH load-bearing (fixed 2026-09-01).
-            // Before this the query was `... ILIKE $1 OR email ILIKE $1 LIMIT 1` with NO active filter and
-            // NO ordering, so "Isaac" matched both isaac@rirobinson.com AND the disabled duplicate
-            // isaac@versedhand.com, and Postgres returned whichever row it reached first. Result: 48 of his
-            // open tasks were assigned to a DISABLED account he cannot see or log into — 23 of them created
-            // AFTER a ticket was filed about the problem, because the ticket could not fix a resolver bug.
-            // Same shape for racquel (10 tasks). An unmatched name already throws, which is correct; the
-            // defect was matching the WRONG one silently.
-            `SELECT id FROM users WHERE (first_name ILIKE $1 OR email ILIKE $1) AND is_active = true
-         ORDER BY (email ILIKE $1) DESC, email LIMIT 1`, [`%${updates.assignee}%`], instance);
-            if (users.length > 0) {
-                // FIX 2026-08-02: this used to PRESERVE existing assignees and append, so the
-                // API path could never reassign — only accumulate. The SQL path already
-                // replaced (delete-then-insert), so the two paths disagreed about what
-                // `assignee` means. REPLACE is the correct semantic and now both agree.
-                assigneeIds = [users[0].id];
-            }
-            else {
-                throw new Error(`Assignee '${updates.assignee}' not found — nothing was changed. ` +
-                    `Use a name or email fragment that matches a workspace member.`);
-            }
-        }
+        // REPLACE, not append (fixed 2026-08-02), so the API and SQL paths agree on what `assignee` means.
+        assigneeIds = id ? [id] : [];
     }
     // --- REST API path (preferred: triggers notifications) ---
     if (hasApiConfig(instance)) {
@@ -558,7 +550,7 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
         if (updates.start_date !== undefined)
             apiParams.start_date = updates.start_date || null;
         await apiUpdateWorkItem(projectId, issueId, apiParams, instance);
-        const drift = await verifyIssueWrite(issueId, updates, instance, descHtml);
+        const drift = await verifyIssueWrite(issueId, updates, instance, descHtml, stateId, reopen);
         if (drift.length > 0)
             return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this.`;
         return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
@@ -605,34 +597,14 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
     if (stateId) {
         setClauses.push(`state_id = $${paramIdx}`);
         params.push(stateId);
-        paramIdx++;
-        // Check if this is a completed state
-        const stateGroup = await query(`SELECT "group" FROM states WHERE id = $1`, [stateId], instance);
-        if (stateGroup.length > 0 && (stateGroup[0].group === 'completed' || stateGroup[0].group === 'cancelled')) {
-            setClauses.push(`completed_at = $${paramIdx}`);
-            params.push(now);
-            paramIdx++;
-        }
+        setClauses.push(reopen ? 'completed_at = NULL' : 'completed_at = $2');
     }
     const result = await execute(`UPDATE issues SET ${setClauses.join(', ')} WHERE id = $1 AND deleted_at IS NULL`, params, instance);
     if (updates.assignee !== undefined) {
         await execute(`UPDATE issue_assignees SET deleted_at = $2 WHERE issue_id = $1 AND deleted_at IS NULL`, [issueId, now], instance);
-        if (updates.assignee) {
-            const users = await query(
-            // ⛔ is_active AND a deterministic ORDER BY are BOTH load-bearing (fixed 2026-09-01).
-            // Before this the query was `... ILIKE $1 OR email ILIKE $1 LIMIT 1` with NO active filter and
-            // NO ordering, so "Isaac" matched both isaac@rirobinson.com AND the disabled duplicate
-            // isaac@versedhand.com, and Postgres returned whichever row it reached first. Result: 48 of his
-            // open tasks were assigned to a DISABLED account he cannot see or log into — 23 of them created
-            // AFTER a ticket was filed about the problem, because the ticket could not fix a resolver bug.
-            // Same shape for racquel (10 tasks). An unmatched name already throws, which is correct; the
-            // defect was matching the WRONG one silently.
-            `SELECT id FROM users WHERE (first_name ILIKE $1 OR email ILIKE $1) AND is_active = true
-         ORDER BY (email ILIKE $1) DESC, email LIMIT 1`, [`%${updates.assignee}%`], instance);
-            if (users.length > 0) {
-                await execute(`INSERT INTO issue_assignees (id, issue_id, assignee_id, project_id, workspace_id, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $6)`, [randomUUID(), issueId, users[0].id, projectId, issueRows[0].workspace_id, now], instance);
-            }
+        if (assigneeIds?.length) {
+            await execute(`INSERT INTO issue_assignees (id, issue_id, assignee_id, project_id, workspace_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6)`, [randomUUID(), issueId, assigneeIds[0], projectId, issueRows[0].workspace_id, now], instance);
         }
     }
     if (labelIds !== undefined) {
@@ -644,7 +616,7 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
     }
     // Same read-back as the API path. `result` is a raw pg command tag ("UPDATE 1")
     // and says nothing about whether the row now holds what was asked for.
-    const drift = await verifyIssueWrite(issueId, updates, instance, descHtml);
+    const drift = await verifyIssueWrite(issueId, updates, instance, descHtml, stateId, reopen);
     if (drift.length > 0)
         return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this. (${result})`;
     return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
@@ -653,38 +625,65 @@ export async function completeIssue(issueIds, instance = 'personal') {
     const now = new Date().toISOString();
     const results = [];
     const useApi = hasApiConfig(instance);
-    for (const issueId of issueIds) {
-        const issue = await query(`SELECT i.id, i.name, i.project_id, p.identifier, i.sequence_id
-       FROM issues i JOIN projects p ON i.project_id = p.id
-       WHERE i.id = $1 AND i.deleted_at IS NULL`, [issueId], instance);
-        if (issue.length === 0) {
-            results.push(`${issueId}: not found`);
-            continue;
+    for (const [index, issueId] of issueIds.entries()) {
+        try {
+            await completeOne(issueId);
         }
+        catch (err) {
+            results.push(`${issueId}: ${err instanceof Error ? err.message : String(err)}`);
+            for (const pending of issueIds.slice(index + 1))
+                results.push(`${pending}: unattempted`);
+            throw new Error(results.join('\n'), { cause: err });
+        }
+    }
+    return results.join('\n');
+    async function completeOne(issueId) {
+        async function readOpenIssue() {
+            const [row] = await query(`SELECT i.id, i.name, i.project_id, p.identifier, i.sequence_id, s."group" AS state_group
+         FROM issues i JOIN projects p ON i.project_id = p.id LEFT JOIN states s ON s.id = i.state_id
+         WHERE i.id = $1 AND i.deleted_at IS NULL`, [issueId], instance);
+            if (!row)
+                results.push(`${issueId}: not found`);
+            else if (row.state_group === 'completed')
+                results.push(`${issueId}: already completed`);
+            else
+                return row;
+        }
+        const issue = await readOpenIssue();
+        if (!issue)
+            return;
         let states = await query(`SELECT id FROM states WHERE project_id = $1 AND deleted_at IS NULL
-       AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [issue[0].project_id], instance);
+       AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [issue.project_id], instance);
         if (states.length === 0) {
             // Fallback: project has no states — search workspace-wide
             const wsRows = await query(`SELECT workspace_id FROM issues WHERE id = $1`, [issueId], instance);
             if (wsRows.length > 0) {
                 states = await query(`SELECT id FROM states WHERE workspace_id = $1 AND deleted_at IS NULL
-           AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [wsRows[0].workspace_id], instance);
+           AND NOT EXISTS (SELECT 1 FROM states WHERE project_id = $2 AND deleted_at IS NULL)
+           AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [wsRows[0].workspace_id, issue.project_id], instance);
             }
         }
         if (states.length === 0) {
-            results.push(`${issue[0].identifier}-${issue[0].sequence_id}: no completed state found`);
-            continue;
+            results.push(`${issue.identifier}-${issue.sequence_id}: no completed state found`);
+            return;
         }
         if (useApi) {
             // REST API path — Plane handles completed_at automatically when state group is 'completed'
-            await apiUpdateWorkItem(issue[0].project_id, issueId, { state: states[0].id }, instance);
+            await apiUpdateWorkItem(issue.project_id, issueId, { state: states[0].id }, instance);
         }
         else {
-            // SQL fallback
-            await execute(`UPDATE issues SET state_id = $2, completed_at = $3, updated_at = $3
-         WHERE id = $1 AND deleted_at IS NULL`, [issueId, states[0].id, now], instance);
+            // Check again in the write itself in case another caller finished first.
+            const tag = await execute(`UPDATE issues SET state_id = $2, completed_at = $3, updated_at = $3
+         WHERE id = $1 AND deleted_at IS NULL AND NOT EXISTS (
+           SELECT 1 FROM states s WHERE s.id = issues.state_id AND s."group" = 'completed'
+         )`, [issueId, states[0].id, now], instance);
+            if (tag === 'UPDATE 0') {
+                if (await readOpenIssue())
+                    throw new Error('Completion did not apply');
+                return;
+            }
         }
-        results.push(`${issue[0].identifier}-${issue[0].sequence_id}: ${issue[0].name} -> completed`);
+        results.push(`${issue.identifier}-${issue.sequence_id}: ${issue.name} -> completed`);
         // Check for recurrence rule in LifeDB
         try {
             const recurrenceResult = await processRecurrenceIfExists(issueId, instance);
@@ -696,7 +695,6 @@ export async function completeIssue(issueIds, instance = 'personal') {
             results.push(`  ↳ Recurrence error: ${err.message}`);
         }
     }
-    return results.join('\n');
 }
 async function processRecurrenceIfExists(issueId, instance) {
     const lifedb = getLifedbPool();
@@ -714,6 +712,9 @@ async function processRecurrenceIfExists(issueId, instance) {
         }
         throw err;
     }
+}
+function recurrenceReceipt(next, created) {
+    return created.includes('\n⚠') ? `${next}\n${created}` : next;
 }
 async function processRecurrence(rule) {
     if (rule.recur_type === 'exercise_cycle') {
@@ -741,7 +742,7 @@ async function processRecurrence(rule) {
         const lifedb = getLifedbPool();
         await lifedb.query(`UPDATE plane_recurrence SET plane_issue_id = $1, updated_at = NOW() WHERE id = $2`, [idMatch[1], rule.id]);
     }
-    return `Next: ${rule.template_name} due ${nextDateStr}`;
+    return recurrenceReceipt(`Next: ${rule.template_name} due ${nextDateStr}`, result);
 }
 async function handleExerciseCycle(rule) {
     const nextType = rule.exercise_last_type === 'Push' ? 'Pull' : 'Push';
@@ -775,7 +776,7 @@ async function handleExerciseCycle(rule) {
        WHERE id = $4`, [idMatch[1], nextType, hadYesterday, rule.id]);
     }
     const restNote = hadYesterday ? ' (rest day earned)' : '';
-    return `Next: ${newName} due ${nextDateStr}${restNote}`;
+    return recurrenceReceipt(`Next: ${newName} due ${nextDateStr}${restNote}`, result);
 }
 function calculateNextDue(rule, currentDue) {
     const next = new Date(currentDue);
