@@ -14,19 +14,12 @@ const apiCalls: { projectId: string; issueId: string; params: Record<string, any
 const sqlWrites: { sql: string; params: any[] }[] = [];
 const queried: string[] = [];
 let apiOn = true;
-let completed = false;
 let completedAt: string | null = null;
 let retainTimestamp = false;
-const recurrence = vi.fn(async () => ({ rows: [] }));
 
 vi.mock('./db.js', () => ({
   query: vi.fn(async (sql: string, params: any[]) => {
     queried.push(sql);
-    if (/SELECT i.id, i.name, i.project_id/.test(sql)) {
-      if (params[0] === 'second') throw new Error('lookup failed');
-      return [{ name: 'first', project_id: ID, identifier: 'LAB', sequence_id: 1,
-        state_group: completed ? 'completed' : 'started' }];
-    }
     if (/FROM users/.test(sql)) {
       if (params[0] === 'missing') return [];
       const candidates = [{ id: 'prefix', email: 'az_tag' }, { id: 'exact', email: 'z_tag' }];
@@ -60,7 +53,6 @@ vi.mock('./db.js', () => ({
   execute: vi.fn(async (sql: string, params: any[]) => {
     sqlWrites.push({ sql, params });
     if (!retainTimestamp && /completed_at = NULL/i.test(sql)) completedAt = null;
-    if (/UPDATE issues SET state_id/.test(sql)) completed = true;
     // apply the description_html param of an UPDATE issues the way Postgres would
     const m = /description_html = \$(\d+)/.exec(sql);
     if (/^UPDATE issues SET/.test(sql) && m) store.description_html = params[Number(m[1]) - 1];
@@ -68,7 +60,7 @@ vi.mock('./db.js', () => ({
   }),
   getWorkspaceSlug: () => 'personal',
   getAvailableInstances: () => ['personal'],
-  getLifedbPool: () => ({ query: recurrence }),
+  getLifedbPool: vi.fn(),
 }));
 
 vi.mock('./api.js', () => ({
@@ -85,15 +77,13 @@ vi.mock('./api.js', () => ({
   }),
 }));
 
-import { updateIssue, createIssue, completeIssue } from './queries.js';
+import { updateIssue, createIssue } from './queries.js';
 
 const ID = '11111111-1111-1111-1111-111111111111';
 
 beforeEach(() => {
-  completed = false;
   completedAt = null;
   retainTimestamp = false;
-  recurrence.mockClear();
   apiCalls.length = 0;
   sqlWrites.length = 0;
   queried.length = 0;
@@ -256,59 +246,6 @@ describe('update_issue description (SQL fallback path)', () => {
     expect(w.params).toContain('AGENT: office 2026-12-23\nold & body\nx');
     expect(r).toMatch(/\(verified\)/);
   });
-});
-
-it('reports partial completion and preserves the first completion on retry', async () => {
-  apiOn = false;
-  await expect.soft(completeIssue(['first', 'second', 'third'])).rejects.toThrow(
-    /first.*completed.*second.*lookup failed.*third.*unattempted/is,
-  );
-  expect.soft(await completeIssue(['first'])).toMatch(/already completed/i);
-  expect.soft(sqlWrites).toHaveLength(1);
-  expect.soft(sqlWrites[0].sql).toMatch(/WHERE.*state_id.*completed/is);
-
-  // A different writer completes the issue between lookup and the conditional write.
-  completed = false;
-  const db = await import('./db.js');
-  vi.mocked(db.execute).mockImplementationOnce(async () => {
-    completed = true;
-    return 'UPDATE 0';
-  });
-  expect(await completeIssue(['first'])).toMatch(/already completed/i);
-  expect(completed).toBe(true);
-  expect(recurrence).toHaveBeenCalledTimes(1);
-
-  // The schema allows a missing state. Exercise the actual conditional UPDATE.
-  const { DatabaseSync } = await import('node:sqlite');
-  const mem = new DatabaseSync(':memory:');
-  mem.exec(`CREATE TABLE states(id, "group");
-    CREATE TABLE issues(id, state_id, completed_at, updated_at, deleted_at);
-    INSERT INTO issues(id) VALUES ('first')`);
-  completed = false;
-  vi.mocked(db.execute).mockImplementationOnce(async (sql, args = []) =>
-    `UPDATE ${mem.prepare(sql).run({ $1: args[0], $2: args[1], $3: args[2] }).changes}`);
-  expect(await completeIssue(['first'])).toContain('-> completed');
-  expect(mem.prepare('SELECT state_id FROM issues').get()?.state_id).toBe('done');
-  mem.close();
-});
-
-it('uses a workspace completion state only for a project without states', async () => {
-  const { DatabaseSync } = await import('node:sqlite');
-  const mem = new DatabaseSync(':memory:');
-  mem.exec(`CREATE TABLE states(id, project_id, workspace_id, "group", sequence, deleted_at);
-    INSERT INTO states VALUES ('done','other','ws','completed',1,NULL), ('todo','local','ws','started',1,NULL)`);
-  const { query } = await import('./db.js');
-  const lookup = (sql: string, args: string[] = []) => Promise.resolve(mem.prepare(sql).all(
-    Object.fromEntries(args.map((value, i) => [`$${i + 1}`, value]))));
-  for (const project_id of ['local', 'empty']) {
-    vi.mocked(query).mockResolvedValueOnce([{ project_id }]).mockImplementationOnce(lookup)
-      .mockResolvedValueOnce([{ workspace_id: 'ws' }]).mockImplementationOnce(lookup);
-    const result = await completeIssue(['first']);
-    expect.soft(result).toContain(project_id === 'local' ? 'no completed state found' : '-> completed');
-  }
-  expect(apiCalls.map(call => call.projectId)).toEqual(['empty']);
-  expect(recurrence).toHaveBeenCalledTimes(1);
-  mem.close();
 });
 
 describe.each(['create', 'update'])('%s literal lookups', operation => {

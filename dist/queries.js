@@ -625,65 +625,38 @@ export async function completeIssue(issueIds, instance = 'personal') {
     const now = new Date().toISOString();
     const results = [];
     const useApi = hasApiConfig(instance);
-    for (const [index, issueId] of issueIds.entries()) {
-        try {
-            await completeOne(issueId);
+    for (const issueId of issueIds) {
+        const issue = await query(`SELECT i.id, i.name, i.project_id, p.identifier, i.sequence_id
+       FROM issues i JOIN projects p ON i.project_id = p.id
+       WHERE i.id = $1 AND i.deleted_at IS NULL`, [issueId], instance);
+        if (issue.length === 0) {
+            results.push(`${issueId}: not found`);
+            continue;
         }
-        catch (err) {
-            results.push(`${issueId}: ${err instanceof Error ? err.message : String(err)}`);
-            for (const pending of issueIds.slice(index + 1))
-                results.push(`${pending}: unattempted`);
-            throw new Error(results.join('\n'), { cause: err });
-        }
-    }
-    return results.join('\n');
-    async function completeOne(issueId) {
-        async function readOpenIssue() {
-            const [row] = await query(`SELECT i.id, i.name, i.project_id, p.identifier, i.sequence_id, s."group" AS state_group
-         FROM issues i JOIN projects p ON i.project_id = p.id LEFT JOIN states s ON s.id = i.state_id
-         WHERE i.id = $1 AND i.deleted_at IS NULL`, [issueId], instance);
-            if (!row)
-                results.push(`${issueId}: not found`);
-            else if (row.state_group === 'completed')
-                results.push(`${issueId}: already completed`);
-            else
-                return row;
-        }
-        const issue = await readOpenIssue();
-        if (!issue)
-            return;
         let states = await query(`SELECT id FROM states WHERE project_id = $1 AND deleted_at IS NULL
-       AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [issue.project_id], instance);
+       AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [issue[0].project_id], instance);
         if (states.length === 0) {
             // Fallback: project has no states — search workspace-wide
             const wsRows = await query(`SELECT workspace_id FROM issues WHERE id = $1`, [issueId], instance);
             if (wsRows.length > 0) {
                 states = await query(`SELECT id FROM states WHERE workspace_id = $1 AND deleted_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM states WHERE project_id = $2 AND deleted_at IS NULL)
-           AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [wsRows[0].workspace_id, issue.project_id], instance);
+           AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [wsRows[0].workspace_id], instance);
             }
         }
         if (states.length === 0) {
-            results.push(`${issue.identifier}-${issue.sequence_id}: no completed state found`);
-            return;
+            results.push(`${issue[0].identifier}-${issue[0].sequence_id}: no completed state found`);
+            continue;
         }
         if (useApi) {
             // REST API path — Plane handles completed_at automatically when state group is 'completed'
-            await apiUpdateWorkItem(issue.project_id, issueId, { state: states[0].id }, instance);
+            await apiUpdateWorkItem(issue[0].project_id, issueId, { state: states[0].id }, instance);
         }
         else {
-            // Check again in the write itself in case another caller finished first.
-            const tag = await execute(`UPDATE issues SET state_id = $2, completed_at = $3, updated_at = $3
-         WHERE id = $1 AND deleted_at IS NULL AND NOT EXISTS (
-           SELECT 1 FROM states s WHERE s.id = issues.state_id AND s."group" = 'completed'
-         )`, [issueId, states[0].id, now], instance);
-            if (tag === 'UPDATE 0') {
-                if (await readOpenIssue())
-                    throw new Error('Completion did not apply');
-                return;
-            }
+            // SQL fallback
+            await execute(`UPDATE issues SET state_id = $2, completed_at = $3, updated_at = $3
+         WHERE id = $1 AND deleted_at IS NULL`, [issueId, states[0].id, now], instance);
         }
-        results.push(`${issue.identifier}-${issue.sequence_id}: ${issue.name} -> completed`);
+        results.push(`${issue[0].identifier}-${issue[0].sequence_id}: ${issue[0].name} -> completed`);
         // Check for recurrence rule in LifeDB
         try {
             const recurrenceResult = await processRecurrenceIfExists(issueId, instance);
@@ -695,6 +668,7 @@ export async function completeIssue(issueIds, instance = 'personal') {
             results.push(`  ↳ Recurrence error: ${err.message}`);
         }
     }
+    return results.join('\n');
 }
 async function processRecurrenceIfExists(issueId, instance) {
     const lifedb = getLifedbPool();
@@ -712,9 +686,6 @@ async function processRecurrenceIfExists(issueId, instance) {
         }
         throw err;
     }
-}
-function recurrenceReceipt(next, created) {
-    return created.includes('\n⚠') ? `${next}\n${created}` : next;
 }
 async function processRecurrence(rule) {
     if (rule.recur_type === 'exercise_cycle') {
@@ -742,7 +713,7 @@ async function processRecurrence(rule) {
         const lifedb = getLifedbPool();
         await lifedb.query(`UPDATE plane_recurrence SET plane_issue_id = $1, updated_at = NOW() WHERE id = $2`, [idMatch[1], rule.id]);
     }
-    return recurrenceReceipt(`Next: ${rule.template_name} due ${nextDateStr}`, result);
+    return `Next: ${rule.template_name} due ${nextDateStr}`;
 }
 async function handleExerciseCycle(rule) {
     const nextType = rule.exercise_last_type === 'Push' ? 'Pull' : 'Push';
@@ -776,7 +747,7 @@ async function handleExerciseCycle(rule) {
        WHERE id = $4`, [idMatch[1], nextType, hadYesterday, rule.id]);
     }
     const restNote = hadYesterday ? ' (rest day earned)' : '';
-    return recurrenceReceipt(`Next: ${newName} due ${nextDateStr}${restNote}`, result);
+    return `Next: ${newName} due ${nextDateStr}${restNote}`;
 }
 function calculateNextDue(rule, currentDue) {
     const next = new Date(currentDue);
