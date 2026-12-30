@@ -17,7 +17,7 @@ When `PLANE_*_API_URL` and `PLANE_*_API_KEY` are set, `create_issue`, `update_is
 
 | Tool | Type | Description |
 |------|------|-------------|
-| `query` | Read | Run arbitrary SELECT/WITH/EXPLAIN against Plane's database |
+| `query` | Read | Run one SELECT/WITH/EXPLAIN statement in a PostgreSQL read-only transaction |
 | `list_projects` | Read | List projects with open/total issue counts |
 | `list_issues` | Read | List issues with filters (project, state, assignee, priority, label) |
 | `get_issue` | Read | Full issue details with assignees, labels, description |
@@ -107,14 +107,18 @@ npm run build
 
 ## Issue writes
 
+The SQL fallback for `create_issue` locks the project’s number allocation until the transaction ends. A failed insert rolls back the entire create, including links.
+
 - States belong to the issue's project. Omit `state` on create to use the first unstarted state or the first project state if none are unstarted. A blank or unknown state fails the write.
 - `complete_issue` leaves an issue unchanged and reports it if the project has no completed state.
 - Assignees must have an active account and active membership in the target workspace. An exact email wins over a partial match. Ambiguous matches fail.
 - With no matching member, `create_issue` warns that the assignee was not set. `update_issue` rejects the change.
 - `update_issue` replaces the requested assignments or labels. Use `assignee: ""` to unassign and `labels: []` to clear labels. The SQL fallback applies the entire replacement and accompanying field edits in one transaction.
-- After either a REST or SQL update, `(verified)` requires the stored active assignee and label IDs to match the requested sets. Order is irrelevant. A mismatch reports which field differs.
+- After either a REST or SQL update, `(verified)` requires the stored active assignee and label IDs to match the requested sets. Order is irrelevant. A mismatch reports which field differs. An edit with no requested state change warns about completion only if the issue became completed.
 
 ## Dates
+
+Monthly recurrence uses `recur_monthday` when configured. A rule for the 31st falls on the last day of February and returns to March 31. Without a configured day it uses the current due day, capped at the end of the next month.
 
 Every "today" is the **America/Chicago** date, computed in code (`chicagoToday()`) and passed to SQL as a parameter. The Plane DB sessions run in UTC, so SQL `CURRENT_DATE` is the UTC date and rolls to tomorrow at 18:00 CST; a test fails if `CURRENT_DATE` reappears in `src/queries.ts`. `tasks_due` tags `OVERDUE` when `target_date` is before the Chicago date.
 

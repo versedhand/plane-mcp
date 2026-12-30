@@ -61,21 +61,46 @@ export function getInstanceConfig(instance) {
         throw new Error(`Plane instance '${instance}' not configured`);
     return config;
 }
+function createPool(config) {
+    const pool = new Pool({ idleTimeoutMillis: 30000, ...config });
+    pool.on('error', error => console.error('Idle database connection lost:', error.message));
+    return pool;
+}
 export function getPool(instance = 'personal') {
-    const config = getInstanceConfig(instance);
-    const key = instance;
-    if (!pools.has(key)) {
-        pools.set(key, new Pool({
-            host: config.host,
-            port: config.port,
-            user: config.user,
-            password: config.password,
-            database: config.database,
-            max: 5,
-            idleTimeoutMillis: 30000,
-        }));
+    if (!pools.has(instance)) {
+        const { host, port, user, password, database } = getInstanceConfig(instance);
+        pools.set(instance, createPool({ host, port, user, password, database, max: 5 }));
     }
-    return pools.get(key);
+    return pools.get(instance);
+}
+/** Keep all statements on one connection. Read-only calls always roll back. */
+export async function inTransaction(instance, work, mode = 'write') {
+    const client = await getPool(instance).connect();
+    let discard = false;
+    const lost = () => { discard = true; };
+    client.on('error', lost);
+    let rollingBack = false;
+    try {
+        await client.query(mode === 'write' ? 'BEGIN' : 'BEGIN READ ONLY');
+        const result = await work(client);
+        rollingBack = mode === 'read only';
+        await client.query(rollingBack ? 'ROLLBACK' : 'COMMIT');
+        return result;
+    }
+    catch (error) {
+        if (rollingBack)
+            discard = true;
+        else
+            await client.query('ROLLBACK').catch(() => {
+                discard = true;
+                console.error('Rollback failed. Discarding database connection.');
+            });
+        throw error;
+    }
+    finally {
+        client.off('error', lost);
+        client.release(discard);
+    }
 }
 export function getWorkspaceSlug(instance = 'personal') {
     const config = getInstanceConfig(instance);
@@ -91,10 +116,10 @@ export function getLifedbPool() {
     if (!lifedbPool) {
         const url = process.env.LIFEDB_URL;
         if (url) {
-            lifedbPool = new Pool({ connectionString: url, max: 3, idleTimeoutMillis: 30000 });
+            lifedbPool = createPool({ connectionString: url, max: 3 });
         }
         else {
-            lifedbPool = new Pool({
+            lifedbPool = createPool({
                 host: process.env.LIFEDB_HOST || 'localhost',
                 port: parseInt(process.env.LIFEDB_PORT || '5432', 10),
                 // No default (2026-11-20): 'postgres' was the superuser, inherited by any session whose shell
@@ -104,7 +129,6 @@ export function getLifedbPool() {
                 password: process.env.LIFEDB_PASSWORD,
                 database: process.env.LIFEDB_NAME || 'lifedb',
                 max: 3,
-                idleTimeoutMillis: 30000,
             });
         }
     }

@@ -9,17 +9,6 @@
  *
  * Env: PLANE_PERSONAL_DB_HOST, PLANE_NTS_DB_HOST, LIFEDB_URL, etc.
  * Legacy: PLANE_DB_HOST (maps to personal instance)
- *
- * Tools (9):
- *   query           — Run arbitrary SELECT against Plane's database
- *   list_projects   — List projects with issue counts
- *   list_issues     — List issues with filters
- *   get_issue       — Get single issue with full details
- *   create_issue    — Create an issue
- *   update_issue    — Update issue fields
- *   complete_issue  — Mark issue(s) as complete (triggers recurrence)
- *   search_issues   — Full-text search across issues
- *   tasks_due       — Cross-instance view of due/overdue tasks
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -51,9 +40,9 @@ const server = new McpServer({
 
 server.tool(
   'query',
-  'Run a read-only SQL query against the Plane database. Supports SELECT, WITH, EXPLAIN.',
+  'Run one SQL statement in a read-only transaction against the Plane database.',
   {
-    sql: z.string().describe('SQL query (SELECT/WITH/EXPLAIN only)'),
+    sql: z.string().describe('One SELECT, WITH or EXPLAIN statement'),
     instance: instanceParam,
   },
   async ({ sql, instance }) => {
@@ -123,7 +112,7 @@ server.tool(
 
 server.tool(
   'create_issue',
-  'Create a new issue in a project.',
+  'Create a new issue in a project. SQL fallback allocates the issue number and saves the issue and links in one transaction.',
   {
     project: z.string().describe('Project identifier or name'),
     name: z.string().describe('Issue title'),
@@ -148,7 +137,7 @@ server.tool(
 
 server.tool(
   'update_issue',
-  'Update only the provided fields. Reads back changes including assignee and label IDs. Reports any mismatch before claiming verification.',
+  'Update only the provided fields. Reads back changes including assignee and label IDs. Reports mismatches and unexpected transitions into a completed state.',
   {
     issue_id: z.string().describe('Issue UUID'),
     name: z.string().optional().describe('New title'),
@@ -190,7 +179,7 @@ server.tool(
 
 server.tool(
   'complete_issue',
-  'Mark issues complete using each project’s completed state. Reports issues without a matching state and leaves them unchanged. Triggers recurrence if configured.',
+  'Mark issues complete using each project’s completed state. Reports issues without a matching state and leaves them unchanged. Triggers recurrence if configured. Monthly recurrence uses the configured day or the last day of a shorter month.',
   {
     issue_ids: z.array(z.string()).describe('Array of issue UUIDs to complete'),
     instance: instanceParam,

@@ -1,7 +1,7 @@
-import { query, execute, getWorkspaceSlug, getAvailableInstances, getLifedbPool } from './db.js';
+import { query, execute, inTransaction, getWorkspaceSlug, getAvailableInstances, getLifedbPool } from './db.js';
 import type { InstanceName } from './db.js';
 import { hasApiConfig, apiCreateWorkItem, apiUpdateWorkItem, type UpdateWorkItemParams } from './api.js';
-import { applyIssueUpdate } from './issue-update.js';
+import { applyIssueUpdate, writeLinks } from './issue-update.js';
 import { randomUUID } from 'crypto';
 import { textToHtml, htmlToStripped, prependLine } from './description.js';
 
@@ -275,6 +275,32 @@ async function resolveProjectState(projectId: string, state: string, instance: I
   return match;
 }
 
+// A name can exist in multiple projects. Resolve every label before starting either write.
+async function resolveLabels(
+  names: string[], workspaceId: string, projectId: string, instance: InstanceName, operation: 'create' | 'update',
+): Promise<string[]> {
+  const ids: string[] = [];
+  const missing: string[] = [];
+  for (const name of names) {
+    const rows = await query(
+      `SELECT id FROM labels WHERE workspace_id = $1 AND project_id = $2 AND lower(name) = lower($3) AND deleted_at IS NULL LIMIT 2`,
+      [workspaceId, projectId, name], instance,
+    );
+    if (rows.length > 1) throw new Error(`Label '${name}' is ambiguous in this project.`);
+    if (rows.length) ids.push(rows[0].id);
+    else missing.push(name);
+  }
+  if (!missing.length) return ids;
+  const known = await query(
+    `SELECT DISTINCT name FROM labels WHERE workspace_id = $1 AND project_id = $2 AND deleted_at IS NULL ORDER BY name`,
+    [workspaceId, projectId], instance,
+  );
+  const note = operation === 'create'
+    ? 'Nothing was created — fix the label name or create the label first, then retry. Existing labels IN THIS PROJECT'
+    : 'Nothing was changed. Existing labels';
+  throw new Error(`Label(s) not found: ${missing.join(', ')}. ${note}: ${known.map(r => r.name).join(', ') || '(none)'}`);
+}
+
 export async function createIssue(opts: {
   project: string;
   name: string;
@@ -330,51 +356,7 @@ export async function createIssue(opts: {
 
   const assigneeId = opts.assignee ? await resolveAssignee(opts.assignee, wsId, inst) : undefined;
 
-  // Resolve label names to UUIDs (needed for both paths)
-  // FIX 2026-08-02: an unknown label used to be SILENTLY DROPPED while the call
-  // reported success. Measured cost: the corpus mandates a `research-review` label
-  // on every research task; the label was not created until 2026-07-31, so 31 of 33
-  // review tasks carry no label. `list_issues(label="research-review")` returned 2
-  // and read as "backlog nearly clear" while the real backlog was 33. Nobody skipped
-  // the gate — the gate's own instrument could not see its own queue.
-  // An unknown label and an attached label must NEVER produce the same output.
-  const labelIds: string[] = [];
-  const missingLabels: string[] = [];
-  if (opts.labels && opts.labels.length > 0) {
-    for (const labelName of opts.labels) {
-      // ⛔ project_id IS LOAD-BEARING (added 2026-09-01). Plane labels are PER-PROJECT,
-      // and this lookup was workspace-scoped with LIMIT 1 and no ORDER BY — so a name
-      // that exists in several projects resolved to whichever row Postgres returned
-      // first, and a name that exists in ANOTHER project resolved to that project's
-      // label instead of failing. MEASURED: NTS-841 was created carrying CMT's
-      // `agent:auto`, and PRJ-141 carries DLY's `research-review`. The read-back below
-      // compares label NAMES, so it reports success on a wrong-UUID write and is
-      // structurally blind to this. Same shape as the assignee resolver fixed earlier
-      // the same day, fifteen lines away in this file.
-      const lblRows = await query(
-        `SELECT id FROM labels WHERE workspace_id = $1 AND project_id = $2 AND lower(name) = lower($3) AND deleted_at IS NULL LIMIT 2`,
-        [wsId, projectId, labelName],
-        inst,
-      );
-      if (lblRows.length > 1) throw new Error(`Label '${labelName}' is ambiguous in this project.`);
-      if (lblRows.length > 0) labelIds.push(lblRows[0].id);
-      else missingLabels.push(labelName);
-    }
-    if (missingLabels.length > 0) {
-      const known = await query(
-        `SELECT DISTINCT name FROM labels WHERE workspace_id = $1 AND project_id = $2 AND deleted_at IS NULL ORDER BY name`,
-        [wsId, projectId],
-        inst,
-      );
-      throw new Error(
-        `Label(s) not found: ${missingLabels.join(', ')}. ` +
-          `Nothing was created — fix the label name or create the label first, then retry. ` +
-          `Existing labels IN THIS PROJECT: ${known.map((r: any) => r.name).join(', ') || '(none)'}`,
-      );
-    }
-  }
-
-  // 2026-12-23: paragraphs, <br> and escaping live in description.ts (this used to be `<p>${text}</p>`).
+  const labelIds = await resolveLabels(opts.labels ?? [], wsId, projectId, inst, 'create');
   const descHtml = textToHtml(opts.description || '');
   const descText = htmlToStripped(descHtml);
 
@@ -404,84 +386,39 @@ export async function createIssue(opts: {
   }
 
   // --- SQL fallback (no API configured) ---
-  await execute(`SELECT pg_advisory_lock(hashtext($1::text))`, [projectId], inst);
-  const seqRows = await query(
-    `SELECT COALESCE(MAX(sequence_id), 0) + 1 as next_seq FROM issues WHERE project_id = $1`,
-    [projectId],
-    inst,
-  );
-  const nextSeq = seqRows[0].next_seq;
-
   const issueId = randomUUID();
   const now = new Date().toISOString();
-
-  const descJson = descText ? textToJsonDoc(opts.description || '') : '{}';
-
-  await execute(
-    `INSERT INTO issues (id, name, description, description_html, description_stripped, priority, state_id,
-       project_id, workspace_id, sequence_id, sort_order, is_draft, created_at, updated_at,
-       start_date, target_date)
-     VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11, false, $12, $12, $13, $14)`,
-    [
-      issueId,
-      opts.name,
-      descJson,
-      descHtml,
-      descText,
-      opts.priority || 'none',
-      stateId,
-      projectId,
-      wsId,
-      nextSeq,
-      nextSeq * 65536,
-      now,
-      opts.start_date || null,
-      opts.target_date || null,
-    ],
-    inst,
-  );
-
-  if (assigneeId) {
-    await execute(
-      `INSERT INTO issue_assignees (id, issue_id, assignee_id, project_id, workspace_id, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $6)`,
-      [randomUUID(), issueId, assigneeId, projectId, wsId, now],
-      inst,
+  const links = { issueId, projectId, workspaceId: wsId, now };
+  const nextSeq = await inTransaction(inst, async client => {
+    // Lock before reading MAX so a waiting create sees the preceding commit.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [projectId]);
+    const { rows } = await client.query(
+      'SELECT COALESCE(MAX(sequence_id), 0) + 1 as next_seq FROM issues WHERE project_id = $1',
+      [projectId],
     );
-  }
-
-  for (const labelId of labelIds) {
-    await execute(
-      `INSERT INTO issue_labels (id, issue_id, label_id, project_id, workspace_id, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $6)`,
-      [randomUUID(), issueId, labelId, projectId, wsId, now],
-      inst,
+    const sequence = rows[0].next_seq;
+    await client.query(
+      `INSERT INTO issues (id, name, description, description_html, description_stripped, priority, state_id,
+         project_id, workspace_id, sequence_id, sort_order, is_draft, created_at, updated_at,
+         start_date, target_date)
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11, false, $12, $12, $13, $14)`,
+      [
+        issueId, opts.name, descText ? textToJsonDoc(opts.description || '') : '{}', descHtml, descText,
+        opts.priority || 'none', stateId, projectId, wsId, sequence, sequence * 65536, now,
+        opts.start_date || null, opts.target_date || null,
+      ],
     );
-  }
+    if (assigneeId) await writeLinks(client, links, 'assignee', [assigneeId], 'create');
+    await writeLinks(client, links, 'label', labelIds, 'create');
+    await client.query(
+      `INSERT INTO issue_sequences (id, issue_id, project_id, workspace_id, sequence, deleted, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, false, $6, $6)`,
+      [randomUUID(), issueId, projectId, wsId, sequence, now],
+    );
+    return sequence;
+  });
 
-  await execute(
-    `INSERT INTO issue_sequences (id, issue_id, project_id, workspace_id, sequence, deleted, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, false, $6, $6)`,
-    [randomUUID(), issueId, projectId, wsId, nextSeq, now],
-    inst,
-  );
-
-  await execute(`SELECT pg_advisory_unlock(hashtext($1::text))`, [projectId], inst);
-
-  // READ-BACK VERIFICATION (added 2026-07-31).
-  //
-  // WHY: this function used to return "Created X" the moment the inserts were
-  // issued — a success message written by the layer that REQUESTED the action,
-  // never by the layer that observed its effect. Concretely, label resolution
-  // above does `if (lblRows.length > 0) labelIds.push(...)`, so an unknown label
-  // name is SILENTLY DROPPED: the caller asks for a label, gets "Created X", and
-  // the issue has no label. That is exactly what happened to the mandated
-  // `research-review` label — every agent that "complied" produced an unlabelled
-  // task and reported success, for months.
-  //
-  // So: query the issue back and report what ACTUALLY attached. This catches
-  // unresolved names AND any future silent drop nobody anticipated, because it
-  // compares requested against observed rather than against expectations.
+  // Verify the committed links before reporting success.
   const notes: string[] = [];
   try {
     const gotLabels = await query(
@@ -525,23 +462,12 @@ function sameIds(actual: string[], expected: string[]): boolean {
   return observed.size === new Set(expected).size && expected.every(id => observed.has(id));
 }
 
-/**
- * Read an issue back after a write and report any drift from what was asked for.
- *
- * FIX 2026-08-02. Both write paths used to report success unconditionally — the API
- * path returned `Updated X-N`, the SQL path returned the raw pg tag `UPDATE 1`.
- * Two silent failures were measured that day: clearing `target_date` ALSO flipped the
- * issue to a completed state, and `complete_issue` succeeded while the issue was back
- * at Todo 23 seconds later. In both cases the call's own output said success.
- *
- * A write that took and a write that did not must never produce the same output.
- * This runs in BOTH paths deliberately: the first version of this fix was added only
- * to the API path, and `hasApiConfig` is false here, so it guarded code that never ran.
- */
+/** Compare the stored row after either write path, including unintended completion on a date edit. */
 async function verifyIssueWrite(
   issueId: string,
   updates: UpdateWorkItemParams,
   instance: InstanceName,
+  wasCompleted: boolean,
   reopen = false,
 ): Promise<string[]> {
   const { description_html: expectedDescHtml, state: expectedStateId, assignees, labels } = updates;
@@ -581,8 +507,7 @@ async function verifyIssueWrite(
   if (labels !== undefined && !sameIds(row.label_ids, labels)) drift.push('labels differ from request');
   if (expectedStateId && row.state_id !== expectedStateId) drift.push('did not reach the requested state');
   if (reopen && row.completed_at !== null) drift.push('completed_at was not cleared');
-  // The dangerous one: a completion nobody asked for.
-  if (updates.state === undefined && row.state_group === 'completed')
+  if (!wasCompleted && updates.state === undefined && row.state_group === 'completed')
     drift.push(`⚠ state is now "${row.state_name}" (completed) and that was not requested`);
   return drift;
 }
@@ -616,8 +541,10 @@ export async function updateIssue(
 
   // Look up issue's project (needed for both paths)
   const issueRows = await query(
-    `SELECT i.project_id, i.workspace_id, p.identifier as project_identifier, i.sequence_id
+    `SELECT i.project_id, i.workspace_id, p.identifier as project_identifier, i.sequence_id,
+            s."group" AS state_group
      FROM issues i JOIN projects p ON i.project_id = p.id
+     LEFT JOIN states s ON i.state_id = s.id
      WHERE i.id = $1 AND i.deleted_at IS NULL`,
     [issueId],
     instance,
@@ -655,39 +582,8 @@ export async function updateIssue(
   const stateId = resolvedState?.id;
   const reopen = resolvedState && !['completed', 'cancelled'].includes(resolvedState.group);
 
-  // Resolve label names to UUIDs. Same rule as createIssue: an unknown label FAILS
-  // rather than being silently dropped. Added 2026-08-02 — update_issue had no labels
-  // param at all, so a label could never be attached to an EXISTING issue and the 31
-  // unlabelled research tasks had no MCP repair path.
-  let labelIds: string[] | undefined;
-  if (updates.labels !== undefined) {
-    labelIds = [];
-    const missing: string[] = [];
-    for (const labelName of updates.labels) {
-      // ⛔ project_id IS LOAD-BEARING — see the note at the createIssue call site.
-      // Labels are per-project; a workspace-wide lookup silently attaches another
-      // project's label and the name-based read-back cannot see it.
-      const rows = await query(
-        `SELECT id FROM labels WHERE workspace_id = $1 AND project_id = $2 AND lower(name) = lower($3) AND deleted_at IS NULL LIMIT 2`,
-        [issueRows[0].workspace_id, issueRows[0].project_id, labelName],
-        instance,
-      );
-      if (rows.length > 1) throw new Error(`Label '${labelName}' is ambiguous in this project.`);
-      if (rows.length > 0) labelIds.push(rows[0].id);
-      else missing.push(labelName);
-    }
-    if (missing.length > 0) {
-      const known = await query(
-        `SELECT DISTINCT name FROM labels WHERE workspace_id = $1 AND project_id = $2 AND deleted_at IS NULL ORDER BY name`,
-        [issueRows[0].workspace_id, issueRows[0].project_id],
-        instance,
-      );
-      throw new Error(
-        `Label(s) not found: ${missing.join(', ')}. Nothing was changed. ` +
-          `Existing labels: ${known.map((r: any) => r.name).join(', ') || '(none)'}`,
-      );
-    }
-  }
+  const labelIds = updates.labels === undefined ? undefined
+    : await resolveLabels(updates.labels, issueRows[0].workspace_id, projectId, instance, 'update');
 
   // Replace the assignment on both paths. An empty string explicitly unassigns.
   let assigneeIds: string[] | undefined;
@@ -714,7 +610,7 @@ export async function updateIssue(
   if (updates.start_date !== undefined) expected.start_date = updates.start_date || null;
 
   async function receipt(result?: string): Promise<string> {
-    const drift = await verifyIssueWrite(issueId, expected, instance, reopen);
+    const drift = await verifyIssueWrite(issueId, expected, instance, issueRows[0].state_group === 'completed', reopen);
     if (drift.length > 0)
       return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this.${result ? ` (${result})` : ''}`;
     return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
@@ -991,7 +887,8 @@ function calculateNextDue(rule: RecurrenceRule, currentDue: Date): Date {
       next.setDate(next.getDate() + 7);
       break;
     case 'monthly':
-      next.setMonth(next.getMonth() + 1);
+      next.setMonth(next.getMonth() + 2, 0); // Last day of next month.
+      next.setDate(Math.min(rule.recur_monthday ?? currentDue.getDate(), next.getDate()));
       break;
     default:
       next.setDate(next.getDate() + 7);
@@ -1154,7 +1051,9 @@ export async function rawQuery(sql: string, instance: InstanceName = 'personal')
     return 'Error: query tool only supports SELECT/WITH/EXPLAIN statements. Use create_issue, update_issue, or complete_issue for mutations.';
   }
 
-  const rows = await query(sql, undefined, instance);
+  // Extended protocol accepts one statement, so the caller cannot end the transaction early.
+  const statement = { text: sql, queryMode: 'extended' };
+  const { rows } = await inTransaction(instance, client => client.query(statement), 'read only');
 
   if (rows.length === 0) return 'No results.';
 

@@ -1,13 +1,7 @@
-/**
- * update_issue / create_issue description handling (2026-12-23 Plane sweep). No database: db.js and api.js are replaced
- * by an in-memory fake issue, so what the server SENDS to Plane (description_html on the REST path, the UPDATE params on
- * the SQL fallback) can be asserted exactly.
- *
- * Bugs: (1) `description` wrapped the whole text in one <p>, unescaped, so paragraphs/lists/tables ran together;
- * (2) there was no way to add one line (the sweep's `AGENT:`/`NEEDS ISAAC:` first line) without reading the whole
- * description and passing it back — every sweep that did so risked replacing the body.
- */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+/** Exercise tool behavior with in-memory database and REST responses. */
+import { EventEmitter } from 'node:events';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
+import { getPool, getLifedbPool } from './db.js';
 
 const store = { name: 'T', priority: 'none', description_html: '' as string | null };
 const apiCalls: { projectId: string; issueId: string; params: Record<string, any> }[] = [];
@@ -21,6 +15,11 @@ let assignees: string[] = [];
 let labels: string[] = [];
 let failAssignment = false;
 const transaction: string[] = [];
+const connection = new EventEmitter();
+let fault = '';
+let wasDone = false;
+let nowDone = false;
+let due: Date;
 
 async function write(sql: string, params: unknown[] = []) {
   sqlWrites.push({ sql, params });
@@ -31,22 +30,36 @@ async function write(sql: string, params: unknown[] = []) {
   return 'UPDATE 1';
 }
 
-vi.mock('./db.js', () => ({
-  getPool: () => ({
+vi.mock('pg', async () => {
+  const { EventEmitter } = await import('node:events');
+  class Pool extends EventEmitter {
+    async query() {
+      return { rows: [{ recur_type: 'monthly', recur_monthday: 31, plane_project_id: ID, template_name: 'Monthly' }] };
+    }
     async connect() {
       transaction.push('connect');
-      return {
-        async query(sql: string, params?: unknown[]) {
-          transaction.push(sql.trim().split(/\s+/)[0]);
-          await write(sql, params);
-          return { command: 'UPDATE', rowCount: 1 };
+      return Object.assign(connection, {
+        async query(input: string | { text: string; queryMode: string }, params?: unknown[]) {
+          if (typeof input !== 'string') {
+            transaction.push(input.queryMode);
+            if (input.text.includes('UPDATE')) throw new Error('read only');
+            return { rows: [{ value: 42 }] };
+          }
+          transaction.push(input.startsWith('BEGIN') ? input : input.trim().split(/\s+/)[0]);
+          if (fault === 'disconnect' && input === 'BEGIN') connection.emit('error', new Error('lost'));
+          if (fault === 'rollback' && input === 'ROLLBACK') throw new Error('rollback failed');
+          await write(input, params);
+          return { command: 'UPDATE', rowCount: 1, rows: [{ next_seq: 9 }] };
         },
-        on: () => {},
-        off: () => {},
-        release: () => transaction.push('release'),
-      };
-    },
-  }),
+        release: (discard: boolean) => transaction.push(discard ? 'discard' : 'release'),
+      });
+    }
+  }
+  return { default: { Pool } };
+});
+
+vi.mock('./db.js', async importOriginal => ({
+  ...await importOriginal<typeof import('./db.js')>(),
   query: vi.fn(async (sql: string, params: any[]) => {
     queried.push(sql);
     if (/FROM users/.test(sql)) {
@@ -60,6 +73,8 @@ vi.mock('./db.js', () => ({
       const candidates = [{ id: 'prefix', email: 'az_tag' }, { id: 'exact', email: 'z_tag' }];
       return /LIMIT 1/.test(sql) ? candidates.slice(0, 1) : candidates;
     }
+    if (/MAX\(sequence_id\)/.test(sql)) return [{ next_seq: 9 }];
+    if (/SELECT target_date FROM issues/.test(sql)) return [{ target_date: due }];
     if (/FROM workspaces/.test(sql)) return [{ id: 'ws' }];
     if (/FROM projects/.test(sql)) {
       const project = { id: ID, identifier: 'LAB' };
@@ -79,21 +94,19 @@ vi.mock('./db.js', () => ({
     if (/FROM states/.test(sql)) return /"group" = 'completed'/.test(sql)
       ? [{ id: 'done', group: 'completed' }] : [{ id: 'todo', group: 'unstarted' }];
     if (/FROM issues i JOIN projects p ON i\.project_id = p\.id/.test(sql))
-      return [{ project_id: 'p1', workspace_id: 'w1', project_identifier: 'DLY', sequence_id: 7 }];
+      return [{ project_id: 'p1', workspace_id: 'w1', project_identifier: 'DLY', identifier: 'DLY', name: store.name, sequence_id: 7,
+        state_group: wasDone && /s\."group" AS state_group/.test(sql) ? 'completed' : 'unstarted' }];
     if (/SELECT description_html FROM issues/.test(sql))
       return [{ description_html: store.description_html }];
     if (/SELECT i\.name, i\.target_date/.test(sql))
       return [{ name: store.name, priority: store.priority, target_date: null, start_date: null,
         assignee_ids: /ia\.assignee_id FROM issue_assignees.*ia\.issue_id = i\.id AND ia\.deleted_at IS NULL/s.test(sql) ? assignees : undefined,
         label_ids: /il\.label_id FROM issue_labels.*il\.issue_id = i\.id AND il\.deleted_at IS NULL/s.test(sql) ? labels : undefined,
-        description_html: store.description_html, state_name: 'Todo', state_group: 'unstarted',
-        state_id: 'todo', completed_at: completedAt }];
+        description_html: store.description_html, state_name: nowDone ? 'Done' : 'Todo', state_group: nowDone ? 'completed' : 'unstarted',
+        state_id: nowDone ? 'done' : 'todo', completed_at: completedAt }];
     return [];
   }),
   execute: vi.fn(write),
-  getWorkspaceSlug: () => 'personal',
-  getAvailableInstances: () => ['personal'],
-  getLifedbPool: vi.fn(),
 }));
 
 vi.mock('./api.js', () => ({
@@ -110,11 +123,19 @@ vi.mock('./api.js', () => ({
   }),
 }));
 
-import { updateIssue, createIssue, completeIssue } from './queries.js';
+import { updateIssue, createIssue, completeIssue, rawQuery } from './queries.js';
 
 const ID = '11111111-1111-1111-1111-111111111111';
 
+vi.stubEnv('PLANE_PERSONAL_DB_HOST', 'fake');
+vi.stubEnv('PLANE_PERSONAL_DB_PASSWORD', ID);
+vi.stubEnv('LIFEDB_USER', 'fake');
+afterAll(() => vi.unstubAllEnvs());
+afterEach(() => vi.restoreAllMocks());
+
 beforeEach(() => {
+  fault = '';
+  wasDone = nowDone = false;
   noProjectStates = failAssignment = false;
   assignees = [];
   labels = [];
@@ -319,11 +340,66 @@ it('excludes accounts outside the target workspace before matching an exact emai
   expect(apiCalls[1].params.assignees).toEqual(['member']);
 });
 
-it('rolls back a failed SQL reassignment on the same connection', async () => {
+it.each(['none', 'disconnect', 'rollback'])('rolls back a failed SQL reassignment on the same connection (%s)', async failure => {
   apiOn = false;
   failAssignment = true;
+  fault = failure;
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   await expect(updateIssue(ID, { assignee: 'Z_TAG' })).rejects.toThrow('assignment failed');
-  expect(transaction).toEqual(['connect', 'BEGIN', 'UPDATE', 'UPDATE', 'INSERT', 'ROLLBACK', 'release']);
+  expect(transaction).toEqual(['connect', 'BEGIN', 'UPDATE', 'UPDATE', 'INSERT', 'ROLLBACK', failure === 'none' ? 'release' : 'discard']);
+  if (failure === 'rollback') expect(log).toHaveBeenCalledWith(expect.stringMatching(/rollback failed/i));
+  expect(connection.listenerCount('error')).toBe(0);
+});
+
+it('handles idle errors once on each database pool', () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  for (const pool of [getPool(), getLifedbPool()]) {
+    expect(pool.listenerCount('error')).toBe(1);
+    pool.emit('error', new Error('idle disconnect'));
+  }
+  expect(log).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the project lock through all SQL create inserts and rolls back a partial create', async () => {
+  apiOn = false;
+  const create = () => createIssue({ project: ID, name: 'T', assignee: 'Z_TAG', labels: ['red'] });
+  expect(await create()).toContain('Created LAB-9');
+  const start = ['connect', 'BEGIN', 'SELECT', 'SELECT', 'INSERT', 'INSERT'];
+  expect(transaction).toEqual([...start, 'INSERT', 'INSERT', 'COMMIT', 'release']);
+  expect(sqlWrites[1].sql).toContain('pg_advisory_xact_lock');
+  expect(sqlWrites[1].params).toEqual([ID]);
+  expect(sqlWrites[2].sql).toContain('MAX(sequence_id)');
+  transaction.length = 0;
+  failAssignment = true;
+  await expect(create()).rejects.toThrow('assignment failed');
+  expect(transaction).toEqual([...start, 'ROLLBACK', 'release']);
+});
+
+it('runs one extended statement in a read-only transaction and cleans up even on rejection', async () => {
+  expect(await rawQuery('SELECT 42 AS value')).toContain('42');
+  const steps = ['connect', 'BEGIN READ ONLY', 'extended', 'ROLLBACK', 'release'];
+  expect(transaction).toEqual(steps);
+  transaction.length = 0;
+  await expect(rawQuery('WITH changed AS (UPDATE fake SET x=1 RETURNING x) SELECT * FROM changed')).rejects.toThrow('read only');
+  expect(transaction).toEqual(steps);
+});
+
+it('clamps monthly dates in February and restores the configured day in March', async () => {
+  for (const [date, expected] of [
+    ['2026-01-31', '2026-02-28'], ['2028-01-31', '2028-02-29'], ['2026-02-28', '2026-03-31'],
+  ]) {
+    due = new Date(date + 'T00:00:00');
+    const receipt = await completeIssue([ID]);
+    expect.soft(receipt).toContain(expected);
+    expect.soft(apiCalls.at(-1)?.params.target_date).toBe(expected);
+  }
+});
+
+it('warns about an unrequested completion only when the issue became completed', async () => {
+  nowDone = true;
+  expect(await updateIssue(ID, { name: 'Renamed' })).toMatch(/DID NOT APPLY CLEANLY.*completed/);
+  wasDone = true;
+  expect(await updateIssue(ID, { name: 'Again' })).toContain('(verified)');
 });
 
 it.each([true, false])('verifies active assignee and label IDs including clears (API=%s)', async useApi => {
@@ -340,7 +416,12 @@ it.each([true, false])('verifies active assignee and label IDs including clears 
   assignees = ['exact'];
   labels = ['blue-id', 'red-id'];
   expect(await updateIssue(ID, replacement)).toContain('(verified)');
-  if (!useApi) expect(transaction.slice(-2)).toEqual(['COMMIT', 'release']);
+  if (!useApi) {
+    expect(transaction.slice(-2)).toEqual(['COMMIT', 'release']);
+    sqlWrites.length = 0;
+    expect(await updateIssue(ID, { labels: ['red', 'blue', 'red'] })).toContain('(verified)');
+    expect(sqlWrites.filter(w => /INSERT INTO issue_labels/.test(w.sql)).map(w => w.params[2])).toEqual(['red-id', 'blue-id']);
+  }
   assignees = [];
   labels = [];
   expect(await updateIssue(ID, clear)).toContain('(verified)');

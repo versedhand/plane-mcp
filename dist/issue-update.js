@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { execute, getPool } from './db.js';
-async function replaceLinks(client, { issueId, projectId, workspaceId, now }, kind, ids) {
+import { execute, inTransaction } from './db.js';
+/** Insert distinct links, retiring previous links only for replacements. */
+export async function writeLinks(client, { issueId, projectId, workspaceId, now }, kind, ids, mode) {
     const table = `issue_${kind}s`;
-    await client.query(`UPDATE ${table} SET deleted_at = $2 WHERE issue_id = $1 AND deleted_at IS NULL`, [issueId, now]);
+    if (mode === 'replace')
+        await client.query(`UPDATE ${table} SET deleted_at = $2 WHERE issue_id = $1 AND deleted_at IS NULL`, [issueId, now]);
     for (const id of new Set(ids)) {
         await client.query(`INSERT INTO ${table} (id, issue_id, ${kind}_id, project_id, workspace_id, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $6)`, [randomUUID(), issueId, id, projectId, workspaceId, now]);
@@ -13,31 +15,15 @@ export async function applyIssueUpdate(sql, params, links, instance) {
     const { assigneeIds, labelIds } = links;
     if (assigneeIds === undefined && labelIds === undefined)
         return execute(sql, params, instance);
-    const client = await getPool(instance).connect();
-    let discard = false;
-    // A checked-out client that loses its connection emits 'error'; without a listener that ends the server.
-    const lost = () => { discard = true; };
-    client.on('error', lost);
-    try {
-        await client.query('BEGIN');
+    return inTransaction(instance, async (client) => {
         const result = await client.query(sql, params);
         if (result.rowCount !== 1)
             throw new Error('Issue no longer available for update');
         if (assigneeIds !== undefined)
-            await replaceLinks(client, links, 'assignee', assigneeIds);
+            await writeLinks(client, links, 'assignee', assigneeIds, 'replace');
         if (labelIds !== undefined)
-            await replaceLinks(client, links, 'label', labelIds);
-        await client.query('COMMIT');
+            await writeLinks(client, links, 'label', labelIds, 'replace');
         return `${result.command} ${result.rowCount}`;
-    }
-    catch (error) {
-        // The first error is the one to report. A connection that cannot roll back is thrown away.
-        await client.query('ROLLBACK').catch(lost);
-        throw error;
-    }
-    finally {
-        client.off('error', lost);
-        client.release(discard);
-    }
+    });
 }
 //# sourceMappingURL=issue-update.js.map

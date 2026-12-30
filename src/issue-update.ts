@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { execute, getPool, type InstanceName } from './db.js';
+import { execute, inTransaction, type InstanceName } from './db.js';
 
 interface IssueRelations {
   issueId: string;
@@ -11,14 +11,16 @@ interface IssueRelations {
   labelIds?: string[];
 }
 
-async function replaceLinks(
+/** Insert distinct links, retiring previous links only for replacements. */
+export async function writeLinks(
   client: PoolClient,
   { issueId, projectId, workspaceId, now }: IssueRelations,
   kind: 'assignee' | 'label',
   ids: string[],
+  mode: 'create' | 'replace',
 ): Promise<void> {
   const table = `issue_${kind}s`;
-  await client.query(
+  if (mode === 'replace') await client.query(
     `UPDATE ${table} SET deleted_at = $2 WHERE issue_id = $1 AND deleted_at IS NULL`,
     [issueId, now],
   );
@@ -41,25 +43,11 @@ export async function applyIssueUpdate(
   const { assigneeIds, labelIds } = links;
   if (assigneeIds === undefined && labelIds === undefined) return execute(sql, params, instance);
 
-  const client = await getPool(instance).connect();
-  let discard = false;
-  // A checked-out client that loses its connection emits 'error'; without a listener that ends the server.
-  const lost = () => { discard = true; };
-  client.on('error', lost);
-  try {
-    await client.query('BEGIN');
+  return inTransaction(instance, async client => {
     const result = await client.query(sql, params);
     if (result.rowCount !== 1) throw new Error('Issue no longer available for update');
-    if (assigneeIds !== undefined) await replaceLinks(client, links, 'assignee', assigneeIds);
-    if (labelIds !== undefined) await replaceLinks(client, links, 'label', labelIds);
-    await client.query('COMMIT');
+    if (assigneeIds !== undefined) await writeLinks(client, links, 'assignee', assigneeIds, 'replace');
+    if (labelIds !== undefined) await writeLinks(client, links, 'label', labelIds, 'replace');
     return `${result.command} ${result.rowCount}`;
-  } catch (error) {
-    // The first error is the one to report. A connection that cannot roll back is thrown away.
-    await client.query('ROLLBACK').catch(lost);
-    throw error;
-  } finally {
-    client.off('error', lost);
-    client.release(discard);
-  }
+  });
 }

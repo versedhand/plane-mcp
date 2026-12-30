@@ -10,6 +10,8 @@ interface InstanceConfig {
 }
 export declare function getInstanceConfig(instance: InstanceName): InstanceConfig;
 export declare function getPool(instance?: InstanceName): pg.Pool;
+/** Keep all statements on one connection. Read-only calls always roll back. */
+export declare function inTransaction<T>(instance: InstanceName, work: (client: pg.PoolClient) => Promise<T>, mode?: 'write' | 'read only'): Promise<T>;
 export declare function getWorkspaceSlug(instance?: InstanceName): string;
 export declare function getAvailableInstances(): InstanceName[];
 export declare function getLifedbPool(): pg.Pool;
