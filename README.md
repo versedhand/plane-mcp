@@ -105,6 +105,15 @@ npm install
 npm run build
 ```
 
+## Issue writes
+
+- States belong to the issue's project. Omit `state` on create to use the first unstarted state or the first project state if none are unstarted. A blank or unknown state fails the write.
+- `complete_issue` leaves an issue unchanged and reports it if the project has no completed state.
+- Assignees must have an active account and active membership in the target workspace. An exact email wins over a partial match. Ambiguous matches fail.
+- With no matching member, `create_issue` warns that the assignee was not set. `update_issue` rejects the change.
+- `update_issue` replaces the requested assignments or labels. Use `assignee: ""` to unassign and `labels: []` to clear labels. The SQL fallback applies the entire replacement and accompanying field edits in one transaction.
+- After either a REST or SQL update, `(verified)` requires the stored active assignee and label IDs to match the requested sets. Order is irrelevant. A mismatch reports which field differs.
+
 ## Dates
 
 Every "today" is the **America/Chicago** date, computed in code (`chicagoToday()`) and passed to SQL as a parameter. The Plane DB sessions run in UTC, so SQL `CURRENT_DATE` is the UTC date and rolls to tomorrow at 18:00 CST; a test fails if `CURRENT_DATE` reappears in `src/queries.ts`. `tasks_due` tags `OVERDUE` when `target_date` is before the Chicago date.

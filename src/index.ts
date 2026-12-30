@@ -128,8 +128,8 @@ server.tool(
     project: z.string().describe('Project identifier or name'),
     name: z.string().describe('Issue title'),
     priority: z.string().optional().describe('Priority: urgent, high, medium, low, none (default: none)'),
-    state: z.string().optional().describe('State name or group (default: unstarted)'),
-    assignee: z.string().optional().describe('Assignee name or email (partial match)'),
+    state: z.string().optional().describe('Nonblank project state name or group. Omit to prefer the first unstarted state.'),
+    assignee: z.string().optional().describe('Active workspace member by exact email or unique name/email fragment. No match creates the issue with a warning.'),
     description: z.string().optional().describe('Issue description (plain text; blank-line-separated paragraphs become separate <p>, newlines <br>, text is escaped)'),
     target_date: z.string().optional().describe('Due date (YYYY-MM-DD)'),
     start_date: z.string().optional().describe('Start date (YYYY-MM-DD)'),
@@ -148,13 +148,13 @@ server.tool(
 
 server.tool(
   'update_issue',
-  'Update an existing issue. Only provided fields are changed. The row is READ BACK after the write and any drift is reported — a success line means the change was verified, not merely requested.',
+  'Update only the provided fields. Reads back changes including assignee and label IDs. Reports any mismatch before claiming verification.',
   {
     issue_id: z.string().describe('Issue UUID'),
     name: z.string().optional().describe('New title'),
     priority: z.string().optional().describe('New priority: urgent, high, medium, low, none'),
-    state: z.string().optional().describe('New state name or group'),
-    assignee: z.string().optional().describe('New assignee name or email — REPLACES the current assignee (empty string unassigns). An unmatched name fails the call.'),
+    state: z.string().optional().describe('Nonblank state name or group in this issue’s project.'),
+    assignee: z.string().optional().describe('Replace with an active workspace member by exact email or unique name/email fragment. Empty string unassigns. No match fails the call.'),
     target_date: z.string().optional().describe('New due date (YYYY-MM-DD, empty string to clear)'),
     start_date: z.string().optional().describe('New start date (YYYY-MM-DD, empty string to clear)'),
     description: z.string().optional().describe(
@@ -190,7 +190,7 @@ server.tool(
 
 server.tool(
   'complete_issue',
-  'Mark one or more issues as complete. Triggers recurrence if configured (spawns next instance automatically).',
+  'Mark issues complete using each project’s completed state. Reports issues without a matching state and leaves them unchanged. Triggers recurrence if configured.',
   {
     issue_ids: z.array(z.string()).describe('Array of issue UUIDs to complete'),
     instance: instanceParam,

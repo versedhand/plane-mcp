@@ -15,12 +15,47 @@ const queried = [];
 let apiOn = true;
 let completedAt = null;
 let retainTimestamp = false;
+let noProjectStates = false;
+let assignees = [];
+let labels = [];
+let failAssignment = false;
+const transaction = [];
+async function write(sql, params = []) {
+    sqlWrites.push({ sql, params });
+    if (failAssignment && /INSERT INTO issue_assignees/.test(sql))
+        throw new Error('assignment failed');
+    if (!retainTimestamp && /completed_at = NULL/i.test(sql))
+        completedAt = null;
+    const m = /description_html = \$(\d+)/.exec(sql);
+    if (/^UPDATE issues SET/.test(sql) && m)
+        store.description_html = String(params[Number(m[1]) - 1]);
+    return 'UPDATE 1';
+}
 vi.mock('./db.js', () => ({
+    getPool: () => ({
+        async connect() {
+            transaction.push('connect');
+            return {
+                async query(sql, params) {
+                    transaction.push(sql.trim().split(/\s+/)[0]);
+                    await write(sql, params);
+                    return { command: 'UPDATE', rowCount: 1 };
+                },
+                release: () => transaction.push('release'),
+            };
+        },
+    }),
     query: vi.fn(async (sql, params) => {
         queried.push(sql);
         if (/FROM users/.test(sql)) {
             if (params[0] === 'missing')
                 return [];
+            if (params[0] === 'outsider' || params[0] === 'visitor') {
+                const memberWorkspace = params[0] === 'outsider' ? 'w1' : 'ws';
+                const scoped = /JOIN workspace_members/.test(sql) && /member_id = u\.id/.test(sql)
+                    && /workspace_id = \$2/.test(sql) && /wm\.is_active = true/.test(sql) && /wm\.deleted_at IS NULL/.test(sql);
+                return scoped && params[1] !== memberWorkspace ? [] : [{ id: 'member', email: params[0] }];
+            }
             const candidates = [{ id: 'prefix', email: 'az_tag' }, { id: 'exact', email: 'z_tag' }];
             return /LIMIT 1/.test(sql) ? candidates.slice(0, 1) : candidates;
         }
@@ -33,6 +68,10 @@ vi.mock('./db.js', () => ({
             return /name/i.test(sql) && ['LAB', ID].includes(params[1])
                 ? [{ id: 'other', identifier: 'BOX' }, project] : [project];
         }
+        if (noProjectStates && /FROM states/.test(sql) && params[0] === 'p1')
+            return [];
+        if (/SELECT workspace_id FROM issues/.test(sql))
+            return [{ workspace_id: 'w1' }];
         if (/FROM states/.test(sql) && params[1] === 'missing')
             return [];
         if (/FROM states/.test(sql) && params[1] === 'To_o' && !/ILIKE/.test(sql))
@@ -41,31 +80,26 @@ vi.mock('./db.js', () => ({
             return [{ id: 'phase' }];
         if (/FROM labels/.test(sql) && params[2] === 'pair')
             return /LIMIT 1/.test(sql) ? [{ id: 'a' }] : [{ id: 'a' }, { id: 'b' }];
+        if (/FROM labels/.test(sql) && ['red', 'blue'].includes(params[2]))
+            return [{ id: params[2] + '-id' }];
         if (/FROM states/.test(sql) && params[1] === 'Done')
             return [{ id: 'done', group: 'completed' }];
         if (/FROM states/.test(sql))
             return /"group" = 'completed'/.test(sql)
                 ? [{ id: 'done', group: 'completed' }] : [{ id: 'todo', group: 'unstarted' }];
-        if (/FROM issues i JOIN projects p ON i\.project_id = p\.id/.test(sql) && /i\.workspace_id/.test(sql))
+        if (/FROM issues i JOIN projects p ON i\.project_id = p\.id/.test(sql))
             return [{ project_id: 'p1', workspace_id: 'w1', project_identifier: 'DLY', sequence_id: 7 }];
         if (/SELECT description_html FROM issues/.test(sql))
             return [{ description_html: store.description_html }];
         if (/SELECT i\.name, i\.target_date/.test(sql))
             return [{ name: store.name, priority: store.priority, target_date: null, start_date: null,
+                    assignee_ids: /ia\.assignee_id FROM issue_assignees.*ia\.issue_id = i\.id AND ia\.deleted_at IS NULL/s.test(sql) ? assignees : undefined,
+                    label_ids: /il\.label_id FROM issue_labels.*il\.issue_id = i\.id AND il\.deleted_at IS NULL/s.test(sql) ? labels : undefined,
                     description_html: store.description_html, state_name: 'Todo', state_group: 'unstarted',
                     state_id: 'todo', completed_at: completedAt }];
         return [];
     }),
-    execute: vi.fn(async (sql, params) => {
-        sqlWrites.push({ sql, params });
-        if (!retainTimestamp && /completed_at = NULL/i.test(sql))
-            completedAt = null;
-        // apply the description_html param of an UPDATE issues the way Postgres would
-        const m = /description_html = \$(\d+)/.exec(sql);
-        if (/^UPDATE issues SET/.test(sql) && m)
-            store.description_html = params[Number(m[1]) - 1];
-        return 'UPDATE 1';
-    }),
+    execute: vi.fn(write),
     getWorkspaceSlug: () => 'personal',
     getAvailableInstances: () => ['personal'],
     getLifedbPool: vi.fn(),
@@ -85,9 +119,13 @@ vi.mock('./api.js', () => ({
         return {};
     }),
 }));
-import { updateIssue, createIssue } from './queries.js';
+import { updateIssue, createIssue, completeIssue } from './queries.js';
 const ID = '11111111-1111-1111-1111-111111111111';
 beforeEach(() => {
+    noProjectStates = failAssignment = false;
+    assignees = [];
+    labels = [];
+    transaction.length = 0;
     completedAt = null;
     retainTimestamp = false;
     apiCalls.length = 0;
@@ -232,6 +270,8 @@ describe('update_issue description (SQL fallback path)', () => {
 });
 describe.each(['create', 'update'])('%s literal lookups', operation => {
     it.each([
+        [{ state: '' }, /state.*empty/i],
+        [{ state: '  ' }, /state.*empty/i],
         [{ state: 'To_o' }, /state.*not found/i],
         [{ labels: ['ph_se'] }, /label.*not found/i],
         [{ labels: ['pair'] }, /ambiguous/i],
@@ -241,6 +281,49 @@ describe.each(['create', 'update'])('%s literal lookups', operation => {
         expect(apiCalls).toHaveLength(0);
         expect(sqlWrites).toHaveLength(0);
     });
+});
+it('never borrows a state when the issue project has none', async () => {
+    noProjectStates = true;
+    await expect.soft(updateIssue(ID, { state: 'Todo' })).rejects.toThrow(/state.*not found/i);
+    expect.soft(await completeIssue([ID])).toMatch(/no completed state found/i);
+    expect(apiCalls).toHaveLength(0);
+    expect(sqlWrites).toHaveLength(0);
+});
+it('excludes accounts outside the target workspace before matching an exact email', async () => {
+    const created = await createIssue({ project: ID, name: 'T', assignee: 'outsider' });
+    expect.soft(created).toMatch(/ASSIGNEE NOT SET/);
+    expect.soft(apiCalls[0].params.assignees).toBeUndefined();
+    await expect(updateIssue(ID, { assignee: 'visitor' })).rejects.toThrow(/assignee.*not found/i);
+    expect(apiCalls).toHaveLength(1);
+    assignees = ['member'];
+    await updateIssue(ID, { assignee: 'outsider' });
+    expect(apiCalls[1].params.assignees).toEqual(['member']);
+});
+it('rolls back a failed SQL reassignment on the same connection', async () => {
+    apiOn = false;
+    failAssignment = true;
+    await expect(updateIssue(ID, { assignee: 'Z_TAG' })).rejects.toThrow('assignment failed');
+    expect(transaction).toEqual(['connect', 'BEGIN', 'UPDATE', 'UPDATE', 'INSERT', 'ROLLBACK', 'release']);
+});
+it.each([true, false])('verifies active assignee and label IDs including clears (API=%s)', async (useApi) => {
+    apiOn = useApi;
+    const replacement = { assignee: 'Z_TAG', labels: ['red', 'blue'] };
+    const clear = { assignee: '', labels: [] };
+    assignees = ['wrong'];
+    labels = ['red-id', 'wrong'];
+    for (const fields of [replacement, clear]) {
+        const result = await updateIssue(ID, fields);
+        expect.soft(result).toMatch(/DID NOT APPLY CLEANLY.*assignee.*label/i);
+        expect.soft(result).not.toContain('(verified)');
+    }
+    assignees = ['exact'];
+    labels = ['blue-id', 'red-id'];
+    expect(await updateIssue(ID, replacement)).toContain('(verified)');
+    if (!useApi)
+        expect(transaction.slice(-2)).toEqual(['COMMIT', 'release']);
+    assignees = [];
+    labels = [];
+    expect(await updateIssue(ID, clear)).toContain('(verified)');
 });
 it('prefers the exact active email and refuses ambiguous assignee fragments', async () => {
     const assignee = 'Z_TAG';
@@ -252,7 +335,7 @@ it('prefers the exact active email and refuses ambiguous assignee fragments', as
     expect.soft(sqlWrites.find(w => /INSERT INTO issue_assignees/.test(w.sql))?.params[2]).toBe('exact');
     const lookups = queried.filter(sql => /FROM users/.test(sql));
     expect.soft(lookups).toHaveLength(3);
-    expect(lookups.every(sql => /is_active = true/.test(sql))).toBe(true);
+    expect(lookups.every(sql => /\s(?:u\.)?is_active = true/.test(sql))).toBe(true);
     const count = sqlWrites.length;
     await expect(updateIssue(ID, { assignee: 'tag' })).rejects.toThrow(/ambiguous/i);
     expect(sqlWrites).toHaveLength(count);

@@ -1,5 +1,6 @@
 import { query, execute, getWorkspaceSlug, getAvailableInstances, getLifedbPool } from './db.js';
 import { hasApiConfig, apiCreateWorkItem, apiUpdateWorkItem } from './api.js';
+import { applyIssueUpdate } from './issue-update.js';
 import { randomUUID } from 'crypto';
 import { textToHtml, htmlToStripped, prependLine } from './description.js';
 // Cache workspace IDs per instance
@@ -206,15 +207,27 @@ function textToJsonDoc(text) {
 // ⛔ is_active is load-bearing (fixed 2026-09-01): "Isaac" once matched a disabled duplicate account and 48 of
 // his open tasks went to an account he cannot see or log into. The defect was matching the WRONG one silently,
 // so a fragment is used only when unique; an exact email wins.
-async function resolveAssignee(input, instance) {
-    const users = await query(`SELECT id, email FROM users WHERE is_active = true
-     AND (strpos(lower(first_name), lower($1)) > 0 OR strpos(lower(email), lower($1)) > 0)
-     ORDER BY email, id`, [input], instance);
+async function resolveAssignee(input, workspaceId, instance) {
+    const users = await query(`SELECT u.id, u.email FROM users u
+     JOIN workspace_members wm ON wm.member_id = u.id
+     WHERE wm.workspace_id = $2 AND wm.is_active = true AND wm.deleted_at IS NULL
+       AND u.is_active = true
+       AND (strpos(lower(u.first_name), lower($1)) > 0 OR strpos(lower(u.email), lower($1)) > 0)
+     ORDER BY u.email, u.id`, [input, workspaceId], instance);
     const exact = users.filter(u => u.email?.toLowerCase() === input.toLowerCase());
     const matches = exact.length ? exact : users;
     if (matches.length > 1)
         throw new Error('Ambiguous assignee. Use a unique email.');
     return matches[0]?.id;
+}
+async function resolveProjectState(projectId, state, instance) {
+    if (!state.trim())
+        throw new Error('State is empty');
+    const [match] = await query(`SELECT id, "group" FROM states WHERE project_id = $1 AND deleted_at IS NULL
+     AND (lower(name) = lower($2) OR "group" = $2) ORDER BY sequence LIMIT 1`, [projectId, state], instance);
+    if (!match)
+        throw new Error(`State '${state}' not found in project`);
+    return match;
 }
 export async function createIssue(opts) {
     const inst = opts.instance || 'personal';
@@ -231,12 +244,8 @@ export async function createIssue(opts) {
     const projectIdentifier = projects[0].identifier;
     // Resolve state (needed for both API and SQL paths)
     let stateId;
-    if (opts.state) {
-        const states = await query(`SELECT id FROM states WHERE project_id = $1 AND deleted_at IS NULL
-       AND (lower(name) = lower($2) OR "group" = $2) ORDER BY sequence LIMIT 1`, [projectId, opts.state], inst);
-        if (states.length === 0)
-            throw new Error(`State '${opts.state}' not found`);
-        stateId = states[0].id;
+    if (opts.state !== undefined) {
+        stateId = (await resolveProjectState(projectId, opts.state, inst)).id;
     }
     else {
         const states = await query(`SELECT id FROM states WHERE project_id = $1 AND deleted_at IS NULL
@@ -252,7 +261,7 @@ export async function createIssue(opts) {
             stateId = states[0].id;
         }
     }
-    const assigneeId = opts.assignee ? await resolveAssignee(opts.assignee, inst) : undefined;
+    const assigneeId = opts.assignee ? await resolveAssignee(opts.assignee, wsId, inst) : undefined;
     // Resolve label names to UUIDs (needed for both paths)
     // FIX 2026-08-02: an unknown label used to be SILENTLY DROPPED while the call
     // reported success. Measured cost: the corpus mandates a `research-review` label
@@ -295,7 +304,7 @@ export async function createIssue(opts) {
     function receipt(id, sequence, notes = []) {
         const base = `Created ${projectIdentifier}-${sequence}: ${opts.name} (id: ${id})`;
         if (opts.assignee && !assigneeId)
-            notes.push('⚠ ASSIGNEE NOT SET — no matching active user.');
+            notes.push('⚠ ASSIGNEE NOT SET — no matching active workspace member.');
         return [base, ...notes].join('\n');
     }
     // --- REST API path (preferred: triggers notifications) ---
@@ -387,6 +396,12 @@ export async function createIssue(opts) {
     }
     return receipt(issueId, nextSeq, notes);
 }
+function sameIds(actual, expected) {
+    if (!Array.isArray(actual))
+        return false;
+    const observed = new Set(actual);
+    return observed.size === new Set(expected).size && expected.every(id => observed.has(id));
+}
 /**
  * Read an issue back after a write and report any drift from what was asked for.
  *
@@ -400,8 +415,13 @@ export async function createIssue(opts) {
  * This runs in BOTH paths deliberately: the first version of this fix was added only
  * to the API path, and `hasApiConfig` is false here, so it guarded code that never ran.
  */
-async function verifyIssueWrite(issueId, updates, instance, expectedDescHtml, expectedStateId, reopen = false) {
+async function verifyIssueWrite(issueId, updates, instance, reopen = false) {
+    const { description_html: expectedDescHtml, state: expectedStateId, assignees, labels } = updates;
     const after = await query(`SELECT i.name, i.target_date, i.start_date, i.priority, i.description_html, i.state_id, i.completed_at, s.name AS state_name, s."group" AS state_group
+       ${assignees === undefined ? '' : `, ARRAY(SELECT ia.assignee_id FROM issue_assignees ia
+         WHERE ia.issue_id = i.id AND ia.deleted_at IS NULL) AS assignee_ids`}
+       ${labels === undefined ? '' : `, ARRAY(SELECT il.label_id FROM issue_labels il
+         WHERE il.issue_id = i.id AND il.deleted_at IS NULL) AS label_ids`}
      FROM issues i LEFT JOIN states s ON i.state_id = s.id
      WHERE i.id = $1 AND i.deleted_at IS NULL`, [issueId], instance);
     const drift = [];
@@ -426,6 +446,10 @@ async function verifyIssueWrite(issueId, updates, instance, expectedDescHtml, ex
         if (norm(row.description_html) !== norm(expectedDescHtml))
             drift.push(`description text is "${norm(row.description_html).slice(0, 80)}${norm(row.description_html).length > 80 ? '…' : ''}" (not what was written)`);
     }
+    if (assignees !== undefined && !sameIds(row.assignee_ids, assignees))
+        drift.push('assignees differ from request');
+    if (labels !== undefined && !sameIds(row.label_ids, labels))
+        drift.push('labels differ from request');
     if (expectedStateId && row.state_id !== expectedStateId)
         drift.push('did not reach the requested state');
     if (reopen && row.completed_at !== null)
@@ -473,22 +497,9 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
     const otherFields = ['name', 'priority', 'state', 'assignee', 'target_date', 'start_date', 'labels'].some((k) => updates[k] !== undefined);
     if (descHtml === undefined && !otherFields && descNote)
         return `${projectIdentifier}-${seqId}: nothing written${descNote}`;
-    let resolvedState;
-    if (updates.state !== undefined) {
-        if (!updates.state.trim())
-            throw new Error('State is empty');
-        const states = await query(`SELECT id, "group" FROM states WHERE project_id = $1 AND deleted_at IS NULL
-       AND (lower(name) = lower($2) OR "group" = $2) ORDER BY sequence LIMIT 1`, [projectId, updates.state], instance);
-        resolvedState = states[0];
-        if (!resolvedState) {
-            // Fallback: project has no states — search workspace-wide for a matching state
-            [resolvedState] = await query(`SELECT id, "group" FROM states WHERE workspace_id = $1 AND deleted_at IS NULL
-         AND NOT EXISTS (SELECT 1 FROM states WHERE project_id = $3 AND deleted_at IS NULL)
-         AND (lower(name) = lower($2) OR "group" = $2) ORDER BY sequence LIMIT 1`, [issueRows[0].workspace_id, updates.state, projectId], instance);
-        }
-        if (!resolvedState)
-            throw new Error(`State '${updates.state}' not found`);
-    }
+    const resolvedState = updates.state === undefined
+        ? undefined
+        : await resolveProjectState(projectId, updates.state, instance);
     const stateId = resolvedState?.id;
     const reopen = resolvedState && !['completed', 'cancelled'].includes(resolvedState.group);
     // Resolve label names to UUIDs. Same rule as createIssue: an unknown label FAILS
@@ -520,7 +531,7 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
     // Replace the assignment on both paths. An empty string explicitly unassigns.
     let assigneeIds;
     if (updates.assignee !== undefined) {
-        const id = updates.assignee ? await resolveAssignee(updates.assignee, instance) : undefined;
+        const id = updates.assignee ? await resolveAssignee(updates.assignee, issueRows[0].workspace_id, instance) : undefined;
         if (updates.assignee && !id) {
             throw new Error(`Assignee '${updates.assignee}' not found — nothing was changed. ` +
                 `Use a name or email fragment that matches a workspace member.`);
@@ -528,32 +539,33 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
         // REPLACE, not append (fixed 2026-08-02), so the API and SQL paths agree on what `assignee` means.
         assigneeIds = id ? [id] : [];
     }
+    const expected = {};
+    if (updates.name !== undefined)
+        expected.name = updates.name;
+    if (updates.priority !== undefined)
+        expected.priority = updates.priority;
+    if (descHtml !== undefined)
+        expected.description_html = descHtml;
+    if (stateId !== undefined)
+        expected.state = stateId;
+    if (assigneeIds !== undefined)
+        expected.assignees = assigneeIds;
+    if (labelIds !== undefined)
+        expected.labels = labelIds;
+    if (updates.target_date !== undefined)
+        expected.target_date = updates.target_date || null;
+    if (updates.start_date !== undefined)
+        expected.start_date = updates.start_date || null;
+    async function receipt(result) {
+        const drift = await verifyIssueWrite(issueId, expected, instance, reopen);
+        if (drift.length > 0)
+            return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this.${result ? ` (${result})` : ''}`;
+        return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
+    }
     // --- REST API path (preferred: triggers notifications) ---
     if (hasApiConfig(instance)) {
-        const apiParams = {};
-        if (updates.name !== undefined)
-            apiParams.name = updates.name;
-        if (updates.priority !== undefined)
-            apiParams.priority = updates.priority;
-        // FIX 2026-08-02: update_issue exposed no description field, so an agent could
-        // not write findings back onto an issue and had to keep the record elsewhere.
-        if (descHtml !== undefined)
-            apiParams.description_html = descHtml;
-        if (stateId !== undefined)
-            apiParams.state = stateId;
-        if (assigneeIds !== undefined)
-            apiParams.assignees = assigneeIds;
-        if (labelIds !== undefined)
-            apiParams.labels = labelIds;
-        if (updates.target_date !== undefined)
-            apiParams.target_date = updates.target_date || null;
-        if (updates.start_date !== undefined)
-            apiParams.start_date = updates.start_date || null;
-        await apiUpdateWorkItem(projectId, issueId, apiParams, instance);
-        const drift = await verifyIssueWrite(issueId, updates, instance, descHtml, stateId, reopen);
-        if (drift.length > 0)
-            return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this.`;
-        return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
+        await apiUpdateWorkItem(projectId, issueId, expected, instance);
+        return receipt();
     }
     // --- SQL fallback ---
     const now = new Date().toISOString();
@@ -599,27 +611,8 @@ export async function updateIssue(issueId, updates, instance = 'personal') {
         params.push(stateId);
         setClauses.push(reopen ? 'completed_at = NULL' : 'completed_at = $2');
     }
-    const result = await execute(`UPDATE issues SET ${setClauses.join(', ')} WHERE id = $1 AND deleted_at IS NULL`, params, instance);
-    if (updates.assignee !== undefined) {
-        await execute(`UPDATE issue_assignees SET deleted_at = $2 WHERE issue_id = $1 AND deleted_at IS NULL`, [issueId, now], instance);
-        if (assigneeIds?.length) {
-            await execute(`INSERT INTO issue_assignees (id, issue_id, assignee_id, project_id, workspace_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $6)`, [randomUUID(), issueId, assigneeIds[0], projectId, issueRows[0].workspace_id, now], instance);
-        }
-    }
-    if (labelIds !== undefined) {
-        await execute(`UPDATE issue_labels SET deleted_at = $2 WHERE issue_id = $1 AND deleted_at IS NULL`, [issueId, now], instance);
-        for (const lid of labelIds) {
-            await execute(`INSERT INTO issue_labels (id, issue_id, label_id, project_id, workspace_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $6)`, [randomUUID(), issueId, lid, projectId, issueRows[0].workspace_id, now], instance);
-        }
-    }
-    // Same read-back as the API path. `result` is a raw pg command tag ("UPDATE 1")
-    // and says nothing about whether the row now holds what was asked for.
-    const drift = await verifyIssueWrite(issueId, updates, instance, descHtml, stateId, reopen);
-    if (drift.length > 0)
-        return `⚠ ${projectIdentifier}-${seqId} UPDATE DID NOT APPLY CLEANLY — verified by reading the row back: ${drift.join('; ')}. Re-check before relying on this. (${result})`;
-    return `Updated ${projectIdentifier}-${seqId} (verified)${descNote}`;
+    const result = await applyIssueUpdate(`UPDATE issues SET ${setClauses.join(', ')} WHERE id = $1 AND deleted_at IS NULL`, params, { issueId, projectId, workspaceId: issueRows[0].workspace_id, now, assigneeIds, labelIds }, instance);
+    return receipt(result);
 }
 export async function completeIssue(issueIds, instance = 'personal') {
     const now = new Date().toISOString();
@@ -633,16 +626,8 @@ export async function completeIssue(issueIds, instance = 'personal') {
             results.push(`${issueId}: not found`);
             continue;
         }
-        let states = await query(`SELECT id FROM states WHERE project_id = $1 AND deleted_at IS NULL
+        const states = await query(`SELECT id FROM states WHERE project_id = $1 AND deleted_at IS NULL
        AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [issue[0].project_id], instance);
-        if (states.length === 0) {
-            // Fallback: project has no states — search workspace-wide
-            const wsRows = await query(`SELECT workspace_id FROM issues WHERE id = $1`, [issueId], instance);
-            if (wsRows.length > 0) {
-                states = await query(`SELECT id FROM states WHERE workspace_id = $1 AND deleted_at IS NULL
-           AND "group" = 'completed' ORDER BY sequence LIMIT 1`, [wsRows[0].workspace_id], instance);
-            }
-        }
         if (states.length === 0) {
             results.push(`${issue[0].identifier}-${issue[0].sequence_id}: no completed state found`);
             continue;
