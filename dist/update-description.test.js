@@ -41,6 +41,8 @@ vi.mock('./db.js', () => ({
                     await write(sql, params);
                     return { command: 'UPDATE', rowCount: 1 };
                 },
+                on: () => { },
+                off: () => { },
                 release: () => transaction.push('release'),
             };
         },

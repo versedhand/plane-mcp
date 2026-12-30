@@ -22,7 +22,7 @@ async function replaceLinks(
     `UPDATE ${table} SET deleted_at = $2 WHERE issue_id = $1 AND deleted_at IS NULL`,
     [issueId, now],
   );
-  for (const id of ids) {
+  for (const id of new Set(ids)) {
     await client.query(
       `INSERT INTO ${table} (id, issue_id, ${kind}_id, project_id, workspace_id, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $6)`,
@@ -43,6 +43,9 @@ export async function applyIssueUpdate(
 
   const client = await getPool(instance).connect();
   let discard = false;
+  // A checked-out client that loses its connection emits 'error'; without a listener that ends the server.
+  const lost = () => { discard = true; };
+  client.on('error', lost);
   try {
     await client.query('BEGIN');
     const result = await client.query(sql, params);
@@ -52,11 +55,11 @@ export async function applyIssueUpdate(
     await client.query('COMMIT');
     return `${result.command} ${result.rowCount}`;
   } catch (error) {
-    discard = true;
-    await client.query('ROLLBACK');
-    discard = false;
+    // The first error is the one to report. A connection that cannot roll back is thrown away.
+    await client.query('ROLLBACK').catch(lost);
     throw error;
   } finally {
+    client.off('error', lost);
     client.release(discard);
   }
 }
